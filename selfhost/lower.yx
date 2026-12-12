@@ -130,6 +130,13 @@ struct Lower {
   closed: List<Bool>,
   // the last location marker of each block
   marked: List<Int>,
+  debug: Bool,
+  debug_records: List<String>,
+  debug_types: List<String>,
+  debug_bindings: Int,
+  debug_scope: Int,
+  debug_marked: List<Int>,
+  debug_homes: List<Int>,
   // the words of each frame slot, and where an aggregate result goes (-1 without one)
   slots: List<Int>,
   result: Int,
@@ -211,6 +218,7 @@ fn block(l: mut Lower) -> Int {
   l.blocks.push(ir.Block { insts: List<ir.Inst>.new(), term: ir.Term.Unreachable })
   l.closed.push(false)
   l.marked.push(0)
+  if l.debug { l.debug_marked.push(-1) }
   return l.blocks.len() - 1
 }
 
@@ -254,13 +262,23 @@ fn mark_position(l: mut Lower) {
   }
 }
 
+// A negative location switches lexical scope. Scope zero is the function with initialized parameters.
+fn mark_scope(l: mut Lower) {
+  if l.debug && !l.in_library && l.debug_scope >= 0 && l.debug_marked.at(l.current) != l.debug_scope {
+    l.blocks.at(l.current).insts.push(instruction(ir.Kind.Loc, -1, -1, -1, -1 - l.debug_scope))
+    l.debug_marked.set(l.current, l.debug_scope)
+  }
+}
+
 fn emit(l: mut Lower, i: ir.Inst) {
-  if needs_location(i) { mark_position(l) }
+  mark_scope(l)
+  if (l.debug && l.debug_scope >= 0) || needs_location(i) { mark_position(l) }
   l.blocks.at(l.current).insts.push(move i)
 }
 
 fn terminate(l: mut Lower, t: ir.Term) {
   if !l.closed.at(l.current) {
+    mark_scope(l)
     l.blocks.at(l.current).term = move t
     l.closed.set(l.current, true)
   }
@@ -3440,6 +3458,8 @@ fn library_function(l: mut Lower, index: Int) -> ir.Function {
   l.blocks = List<ir.Block>.new()
   l.closed = List<Bool>.new()
   l.marked = List<Int>.new()
+  l.debug_marked = List<Int>.new()
+  l.debug_scope = -1
   l.owned = List<Owned>.new()
   l.slots = List<Int>.new()
   l.site = ir.Location { file: 0, line: 0, column: 0 }
@@ -4910,8 +4930,10 @@ fn switch_arms(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: In
       jump(l, inside)
     }
     l.current = inside
+    let outer_scope = l.debug_scope
     if v >= 0 { payload(l, tree, pattern, a, ty, v) }
     body(l, tree, ast.child(tree, at, 2), result)
+    l.debug_scope = outer_scope
     jump(l, end)
     l.current = next
     at = tree.at(at).end
@@ -4940,7 +4962,10 @@ fn payload(l: mut Lower, tree: view List<ast.AstNode>, pattern: Int, a: Int, ty:
       let from = offset_by(l, a, offset)
       read = copy_temporary(l, from, held)
     }
-    if id >= 0 { l.values.set(id, read) }
+    if id >= 0 {
+      l.values.set(id, read)
+      debug_binding(l, id, false)
+    }
     offset = offset + 8 * words(l, held)
     k = k + 1
     at = tree.at(at).end
@@ -5201,6 +5226,7 @@ fn bind_parts(l: mut Lower, tree: view List<ast.AstNode>, pattern: Int, s: view 
   let kind = tag(tree, pattern)
   if kind == "Bind" {
     let id = binding(l, tree, pattern)
+    if l.debug { l.debug_homes.set(id, -1) }
     if borrowed && (owns(l, s.ty) || (l.aliasing && l.boxed.at(id))) {
       var offset = 0
       for k in 0..s.offsets.len() { offset = offset + s.offsets.at(k) }
@@ -5354,6 +5380,11 @@ fn alternatives(l: mut Lower, tree: view List<ast.AstNode>, arm: Int, patterns: 
 // the drop flag of the temporary the parts move out of
 fn names_of(l: mut Lower, tree: view List<ast.AstNode>, pattern: Int, s: view Subject, how: Int) {
   if how >= 0 { move_parts(l, tree, pattern, s, how) } else { bind_parts(l, tree, pattern, s, how == -1) }
+  if l.debug && !l.in_library {
+    for node in pattern..tree.at(pattern).end {
+      if tree.at(node).tag == "Bind" { debug_binding(l, binding(l, tree, node), false) }
+    }
+  }
 }
 
 fn tested_arms(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: Int) {
@@ -5420,6 +5451,7 @@ fn tested_arms(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: In
       matches(l, tree, pattern, s, yes, no)
     }
     l.current = yes
+    let outer_scope = l.debug_scope
     names_of(l, tree, pattern, s, how)
     if tree.at(guard).tag == "_" { run_arm(l, tree, arm, done, result) } else {
       let holds_it = block(l)
@@ -5433,6 +5465,7 @@ fn tested_arms(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: In
       jump(l, after)
       l.current = after
     }
+    l.debug_scope = outer_scope
     jump(l, end)
     l.current = no
     jump(l, end)
@@ -5496,9 +5529,11 @@ fn chain(l: mut Lower, tree: view List<ast.AstNode>, patterns: view List<Int>, a
 // the names of an arm and its body, in one scope
 fn taken(l: mut Lower, tree: view List<ast.AstNode>, arm: Int, pattern: Int, s: view Subject, result: Int, how: Int) {
   let mark = l.owned.len()
+  let outer_scope = l.debug_scope
   names_of(l, tree, pattern, s, how)
   statements(l, tree, ast.child(tree, arm, 2), result)
   leave(l, mark)
+  l.debug_scope = outer_scope
 }
 
 // ---------- statements ----------
@@ -5580,9 +5615,22 @@ fn comptime_assert(l: mut Lower, tree: view List<ast.AstNode>, value: Int) -> Bo
 fn statements(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: Int) {
   let list = ast.child(tree, node, 0)
   let mark = l.deferred.len()
+  let outer_scope = l.debug_scope
   let was_dead = l.dead
   var at = list + 1
   while at < tree.at(list).end {
+    if l.debug && !l.in_library {
+      var pos = position_node(tree, at)
+      if pos < 0 {
+        for item in at..tree.at(at).end {
+          if tree.at(item).tag == "Pos" { pos = item; break }
+        }
+      }
+      if pos >= 0 {
+        l.site = read_position(l, tree, pos)
+        mark_position(l)
+      }
+    }
     let last = tree.at(at).end == tree.at(list).end
     if tree.at(at).tag == "Expr" && comptime_assert(l, tree, ast.child(tree, at, 0)) {
       // checked with the types: nothing is left of it
@@ -5602,14 +5650,179 @@ fn statements(l: mut Lower, tree: view List<ast.AstNode>, node: Int, result: Int
   if !l.dead && !l.checked.closed.contains(list) { run_defers(l, tree, mark) }
   while l.deferred.len() > mark { let unused = l.deferred.pop() }
   l.dead = was_dead
+  l.debug_scope = outer_scope
+}
+
+// Debug types refer to canonical type indices, allocated before visiting their fields so pointer cycles terminate.
+fn debug_type_id(l: mut Lower, key: view String) -> Int {
+  for i in 0..l.debug_types.len() {
+    if l.debug_types.at(i) == key { return i }
+  }
+  return -1
+}
+
+fn debug_new_type(l: mut Lower, key: view String) -> Int {
+  l.debug_types.push(String.from(key))
+  return l.debug_types.len() - 1
+}
+
+fn debug_type_row(l: mut Lower, id: Int, kind: view String, name: view String, size: Int, extra: Int) {
+  l.debug_records.push("type\t{id}\t{kind}\t{name}\t{size}\t{extra}")
+}
+
+fn debug_field(l: mut Lower, owner: Int, name: view String, field: Int, offset: Int) {
+  l.debug_records.push("member\t{owner}\t{name}\t{field}\t{offset}")
+}
+
+fn debug_type(l: mut Lower, ty: view String) -> Int {
+  let known = debug_type_id(l, ty)
+  if known >= 0 { return known }
+  let id = debug_new_type(l, ty)
+  if ty == "Bool" { debug_type_row(l, id, "base", ty, 1, 2) }
+  else if is_float(ty) {
+    var size = 8
+    if ty == "Float32" { size = 4 }
+    debug_type_row(l, id, "base", ty, size, 4)
+  } else if ty == "Char" || is_integer(ty) {
+    var size = 8
+    var encoding = 5
+    if ty == "Char" || ty.starts_with("UInt") { encoding = 7 }
+    if ty == "Int8" || ty == "UInt8" { size = 1 }
+    if ty == "Int16" || ty == "UInt16" { size = 2 }
+    if ty == "Int32" || ty == "UInt32" { size = 4 }
+    debug_type_row(l, id, "base", ty, size, encoding)
+  } else if ty.starts_with("Ptr<") || is_box(l, ty) {
+    let target = debug_type(l, element(ty))
+    debug_type_row(l, id, "pointer", ty, 8, target)
+  } else if ty == "Text" {
+    let record = debug_new_type(l, "$text_record")
+    debug_type_row(l, record, "record", "Text", 8, 0)
+    debug_field(l, record, "len", debug_type(l, "Int"), 0)
+    debug_type_row(l, id, "pointer", ty, 8, record)
+  } else if is_array(ty) {
+    let held = element(ty)
+    let stride = element_bytes(l, held)
+    var target = debug_type(l, held)
+    if narrow_range(held) != "" {
+      // The debugger's byte-array printer assumes contiguous characters. These elements occupy machine words.
+      let packed = "$array_element:{held}"
+      target = debug_type_id(l, packed)
+      if target < 0 {
+        target = debug_new_type(l, packed)
+        var encoding = 5
+        if held.starts_with("UInt") { encoding = 7 }
+        debug_type_row(l, target, "base", held, stride, encoding)
+      }
+    }
+    debug_type_row(l, id, "array", ty, stride, target)
+    l.debug_records.push("count\t{id}\t{array_length(ty)}")
+  } else if ty == "String" || is_list(ty) || is_slice(ty) || ty.starts_with("fn(") || ty.starts_with("$dyn<") {
+    let address = debug_type(l, "$address")
+    if ty.starts_with("fn(") || ty.starts_with("$dyn<") {
+      let size = 8 * words(l, ty)
+      debug_type_row(l, id, "record", ty, size, 0)
+      if ty.starts_with("fn(") {
+        debug_field(l, id, "code", address, 0)
+        debug_field(l, id, "env", address, 8)
+      } else {
+        debug_field(l, id, "data", address, 0)
+      }
+    } else {
+      var data = address
+      if ty == "String" { data = debug_type(l, "Ptr<UInt8>") }
+      let int = debug_type(l, "Int")
+      debug_type_row(l, id, "record", ty, 24, 0)
+      debug_field(l, id, "data", data, 0)
+      debug_field(l, id, "len", int, 8)
+      debug_field(l, id, "cap", int, 16)
+    }
+  } else {
+    let e = sum(l, ty)
+    let k = shape(l, ty)
+    if e >= 0 {
+      let backing = debug_type(l, "UInt64")
+      var payload = false
+      for v in 0..l.sums.at(e).cases.len() {
+        if l.sums.at(e).cases.at(v).types.len() > 0 { payload = true }
+      }
+      var tag_id = id
+      var tag_name = String.from(ty)
+      if payload {
+        tag_name = "{ty}Tag"
+        tag_id = debug_new_type(l, "$tag:{ty}")
+        debug_type_row(l, id, "variant", ty, 8 * words(l, ty), tag_id)
+      }
+      debug_type_row(l, tag_id, "enum", tag_name, 8, backing)
+      for v in 0..l.sums.at(e).cases.len() {
+        let name = String.from(l.sums.at(e).cases.at(v).name)
+        l.debug_records.push("enumerator\t{tag_id}\t{name}")
+        if payload {
+          var record = -1
+          let length = l.sums.at(e).cases.at(v).types.len()
+          if length > 0 {
+            record = debug_new_type(l, "$payload:{ty}:{v}")
+            var offset = 0
+            for f in 0..length {
+              let field = carried(l, ty, e, v, f)
+              let size = 8 * words(l, field)
+              if size > 0 { debug_field(l, record, "_{f}", debug_type(l, field), offset) }
+              offset = offset + size
+            }
+            debug_type_row(l, record, "record", "{ty}::{name}", offset, 0)
+          }
+          l.debug_records.push("case\t{id}\t{name}\t{record}")
+        }
+      }
+    } else if k >= 0 {
+      debug_type_row(l, id, "record", ty, 8 * words(l, ty), 0)
+      var offset = 0
+      for f in 0..l.shapes.at(k).fields.len() {
+        let field = field_type(l, ty, k, f)
+        let size = 8 * words(l, field)
+        if size > 0 {
+          let name = String.from(l.shapes.at(k).fields.at(f))
+          debug_field(l, id, name, debug_type(l, field), offset)
+        }
+        offset = offset + size
+      }
+    } else {
+      debug_type_row(l, id, "base", "Address", 8, 1)
+    }
+  }
+  return id
+}
+
+fn debug_binding(l: mut Lower, id: Int, parameter: Bool) {
+  if !l.debug || l.in_library || id < 0 || l.values.at(id) < 0 { return }
+  let name = String.from(l.bound.bindings.at(id).name)
+  if name == "_" || name.starts_with("$") || name.starts_with("#") { return }
+  let ty = type_terms.substitute(l.checked.bindings.at(id), l.current_sub)
+  let kind = debug_type(l, ty)
+  var slot = l.debug_homes.at(id)
+  var indirect = 0
+  if slot < 0 {
+    // Save the address of a lent scalar or aggregate, or move a scalar register into a stable home.
+    if l.boxed.at(id) || !is_scalar(ty) { indirect = 1 }
+    let value = l.values.at(id)
+    slot = l.slots.len()
+    let home = new_slot(l, 1)
+    store(l, home, 0, value)
+  }
+  var parent = l.debug_scope
+  if parameter { parent = -1 }
+  l.debug_bindings = l.debug_bindings + 1
+  l.debug_records.push("binding\t{l.debug_bindings}\t{l.function_index}\t{parent}\t{slot}\t{indirect}\t{kind}\t{name}")
+  if !parameter { l.debug_scope = l.debug_bindings }
 }
 
 // `let name = v`: a register of its own for the variable, or a word of the frame when it is lent as `mut`
 fn declare(l: mut Lower, id: Int, v: Int) {
   if l.boxed.at(id) {
+    let index = l.slots.len()
     let slot = new_slot(l, 1)
     store(l, slot, 0, v)
     l.values.set(id, slot)
+    if l.debug && !l.in_library { l.debug_homes.set(id, index) }
     return
   }
   let x = register(l)
@@ -5624,19 +5837,20 @@ fn unpack(l: mut Lower, tree: view List<ast.AstNode>, pattern: Int, from: Int, o
     if is_scalar(ty) {
       let x = load(l, from, offset)
       if id < 0 { return }
+      if l.debug && !l.in_library { l.boxed.set(id, true) }
       if l.boxed.at(id) {
-        let slot = new_slot(l, 1)
-        store(l, slot, 0, x)
-        l.values.set(id, slot)
+        declare(l, id, x)
       } else {
         l.values.set(id, x)
       }
+      debug_binding(l, id, false)
       return
     }
     let part = offset_by(l, from, offset)
     let home = copy_temporary(l, part, ty)
     if id >= 0 { l.values.set(id, home) }
     if owns(l, ty) { let flag = track(l, id, home, ty) }
+    if id >= 0 { debug_binding(l, id, false) }
     return
   }
   let parts = type_terms.arguments(ty)
@@ -5731,17 +5945,23 @@ fn statement(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
       if tree.at(ast.child(tree, node, 1)).tag == "true" { unsupported("a `var` of an owned element") }
       let at = place(l, tree, init)
       let address = offset_by(l, at.base, at.offset)
-      l.values.set(binding(l, tree, node), address)
+      let id = binding(l, tree, node)
+      l.values.set(id, address)
+      debug_binding(l, id, false)
       return
     }
     let v = expression(l, tree, init)
     let id = binding(l, tree, node)
-    if is_scalar(ty) { declare(l, id, v) } else {
+    if is_scalar(ty) {
+      if l.debug && !l.in_library { l.boxed.set(id, true) }
+      declare(l, id, v)
+    } else {
       var home = v
       if !fresh(l, tree, init) { home = copy_temporary(l, v, ty) }
       l.values.set(id, home)
       if owns(l, ty) { let flag = track(l, id, home, ty) }
     }
+    debug_binding(l, id, false)
   } else if kind == "Unpack" {
     let init = plain(tree, ast.child(tree, node, 1))
     let ty = type_of(l, init)
@@ -5970,6 +6190,15 @@ fn set_element(l: mut Lower, list: Int, index: Int, value: Int, ty: view String)
 
 // `for x in a..b` is a loop over a hidden counter whose step runs on `continue`; an inclusive range leaves before
 // the step that would pass the end
+fn for_body(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
+  let outer_scope = l.debug_scope
+  if l.debug && !l.in_library && ast.name_at(tree, node, 1) != "_" {
+    debug_binding(l, binding(l, tree, node), false)
+  }
+  statements(l, tree, ast.child(tree, node, 5), -1)
+  l.debug_scope = outer_scope
+}
+
 fn for_range(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
   let range = ast.child(tree, node, 3)
   if tree.at(range).tag == "Method" && is_pieces(ast.name_at(tree, range, 1)) && is_sequence(receiver_type(l, ast.child(tree, range, 0))) {
@@ -6031,7 +6260,9 @@ fn for_range(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
   l.loops.push(Loop { brk: end, cont: step, mark: l.owned.len(), deferred: l.deferred.len(), label: String.from(l.next_label) })
   // `for _` names nothing
   if ast.name_at(tree, node, 1) != "_" { declare(l, binding(l, tree, node), counter) }
-  body(l, tree, ast.child(tree, node, 5), -1)
+  let mark = l.owned.len()
+  for_body(l, tree, node)
+  leave(l, mark)
   jump(l, step)
   l.current = step
   let saved = l.site
@@ -6126,7 +6357,7 @@ fn for_temporary(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
     let flag = track(l, id, x, held)
   } else if is_scalar(held) { declare(l, id, x) } else { l.values.set(id, x) }
   l.site = saved
-  statements(l, tree, ast.child(tree, node, 5), -1)
+  for_body(l, tree, node)
   l.site = loop_site
   leave(l, mark)
   jump(l, head)
@@ -6252,7 +6483,7 @@ fn for_sequence(l: mut Lower, tree: view List<ast.AstNode>, node: Int, given: vi
     l.values.set(id, copy_temporary(l, address, held))
   }
   l.site = saved
-  statements(l, tree, ast.child(tree, node, 5), -1)
+  for_body(l, tree, node)
   leave(l, mark)
   jump(l, step)
   l.current = step
@@ -6343,7 +6574,7 @@ fn for_iterator(l: mut Lower, tree: view List<ast.AstNode>, node: Int, ty: view 
       l.values.set(id, copy_temporary(l, part, item))
     }
   }
-  statements(l, tree, ast.child(tree, node, 5), -1)
+  for_body(l, tree, node)
   leave(l, inner)
   jump(l, join)
   l.current = next
@@ -6501,7 +6732,7 @@ fn for_pieces(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
   let header = slice_header(l, whole, ty, i, e, true)
   l.values.set(binding(l, tree, node), header)
   l.site = saved
-  statements(l, tree, ast.child(tree, node, 5), -1)
+  for_body(l, tree, node)
   leave(l, mark)
   jump(l, step)
   l.current = step
@@ -6610,7 +6841,7 @@ fn for_chars(l: mut Lower, tree: view List<ast.AstNode>, node: Int) {
   let character = read_character(l, "char_at", whole, counter)
   declare(l, binding(l, tree, node), character)
   l.site = saved
-  statements(l, tree, ast.child(tree, node, 5), -1)
+  for_body(l, tree, node)
   leave(l, mark)
   jump(l, step)
   l.current = step
@@ -6697,6 +6928,8 @@ fn function(l: mut Lower, tree: view List<ast.AstNode>, node: Int, index: Int) -
   l.blocks = List<ir.Block>.new()
   l.closed = List<Bool>.new()
   l.marked = List<Int>.new()
+  l.debug_marked = List<Int>.new()
+  l.debug_scope = -1
   l.slots = List<Int>.new()
   l.registers = 0
   l.site = ir.Location { file: 0, line: 0, column: 0 }
@@ -6714,11 +6947,17 @@ fn function(l: mut Lower, tree: view List<ast.AstNode>, node: Int, index: Int) -
     if id < 0 { continue }
     l.values.set(id, -1)
     l.boxed.set(id, false)
+    if l.debug { l.debug_homes.set(id, -1) }
     l.flags.set(id, -1)
     l.capture_flags.set(id, -1)
   }
   let entry = block(l)
   l.current = entry
+  if l.debug && !l.in_library {
+    position(l, tree, node)
+    if l.site.line > 0 { l.debug_records.push("decl\t{index}\t{location(l)}") }
+    l.site = ir.Location { file: 0, line: 0, column: 0 }
+  }
   let result = String.from(l.signatures.at(index).result)
   // an aggregate result is written through a hidden first parameter
   if result != "" && !is_scalar(result) { l.result = register(l) }
@@ -6751,7 +6990,9 @@ fn function(l: mut Lower, tree: view List<ast.AstNode>, node: Int, index: Int) -
     // a scalar that arrives by value and is lent further moves to the frame
     let id = binding(l, tree, at)
     let scalar_value = tree.at(at).tag == "Param" && !(closure && modes.at(ordinal) == "Mut") && is_scalar(type_terms.substitute(l.checked.bindings.at(id), l.current_sub))
-    if l.boxed.at(id) && scalar_value && tree.at(ast.child(tree, at, 1)).tag != "Mut" {
+    let parameter_value = scalar_value && tree.at(ast.child(tree, at, 1)).tag != "Mut"
+    if l.debug && !l.in_library && parameter_value { l.boxed.set(id, true) }
+    if l.boxed.at(id) && parameter_value {
       let arrived = l.values.at(id)
       declare(l, id, arrived)
     }
@@ -6770,9 +7011,11 @@ fn function(l: mut Lower, tree: view List<ast.AstNode>, node: Int, index: Int) -
         let flag = track(l, id, address, held)
       }
     }
+    debug_binding(l, id, true)
     at = tree.at(at).end
     ordinal = ordinal + 1
   }
+  l.debug_scope = 0
   if closure { bind_captures(l, tree, node, environment) }
   l.worker_done = closure && result == "ThreadDone" && (tree.at(ast.child(tree, node, 3)).tag == "true" || l.completed.contains(node))
   statements(l, tree, written, -1)
@@ -7363,6 +7606,8 @@ fn thunk(l: mut Lower, target: Int) -> ir.Function {
   l.blocks = List<ir.Block>.new()
   l.closed = List<Bool>.new()
   l.marked = List<Int>.new()
+  l.debug_marked = List<Int>.new()
+  l.debug_scope = -1
   l.slots = List<Int>.new()
   l.site = ir.Location { file: 0, line: 0, column: 0 }
   l.current = block(l)
@@ -7453,6 +7698,8 @@ fn routine(l: mut Lower, tree: view List<ast.AstNode>, k: Int) -> ir.Function {
   l.blocks = List<ir.Block>.new()
   l.closed = List<Bool>.new()
   l.marked = List<Int>.new()
+  l.debug_marked = List<Int>.new()
+  l.debug_scope = -1
   l.slots = List<Int>.new()
   l.site = ir.Location { file: 0, line: 0, column: 0 }
   var name = String.from(l.helpers.at(k).kind)
@@ -9437,15 +9684,17 @@ fn main() {
   }
   var full = true
   var optimized = false
+  var debug = false
   var valid = args.len() >= 4
   for i in 4..args.len() {
     let argument = args.at(i)
     if argument == "--brief" && full { full = false }
     else if argument == "--optimize" && !optimized { optimized = true }
+    else if argument == "--dwarf" && !debug { debug = true }
     else { valid = false }
   }
   if !valid {
-    io.eprintln("usage: lower FILE.ast SOURCE.yx LIBRARY.ast [--brief] [--optimize]")
+    io.eprintln("usage: lower FILE.ast SOURCE.yx LIBRARY.ast [--brief] [--optimize] [--dwarf]")
     env.exit(2)
     return
   }
@@ -9495,6 +9744,13 @@ fn main() {
     blocks: List<ir.Block>.new(),
     closed: List<Bool>.new(),
     marked: List<Int>.new(),
+    debug: debug,
+    debug_records: List<String>.new(),
+    debug_types: List<String>.new(),
+    debug_bindings: 0,
+    debug_scope: -1,
+    debug_marked: List<Int>.new(),
+    debug_homes: List<Int>.new(),
     slots: List<Int>.new(),
     result: -1,
     function_index: -1,
@@ -9539,6 +9795,7 @@ fn main() {
   for k in 0..l.bound.bindings.len() {
     l.values.push(-1)
     l.boxed.push(false)
+    if debug { l.debug_homes.push(-1) }
     l.flags.push(-1)
     l.capture_flags.push(-1)
   }
@@ -9572,6 +9829,7 @@ fn main() {
     l.completed.push(closure)
   }
   var result = program(l, file.nodes)
+  for i in 0..l.debug_records.len() { result.debug.push(String.from(l.debug_records.at(i))) }
   if optimized { optimize.run(result) }
   let text = ir.dump(result, full)
   match io.write_stdout(text) {

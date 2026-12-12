@@ -1,7 +1,7 @@
 // A first x86-64 emitter and ELF writer in Yerux (plan 2.0, B2), fed by the Rust lowering.
 //
 //   yerux ir FILE.yx --full > FILE.ir
-//   x64 FILE.ir -o BIN [--debug-alloc|--windows]
+//   x64 FILE.ir -o BIN [--debug-alloc] [--dwarf] [--windows]
 //                               exit 3 when the program uses something this emitter does not support yet
 //
 // Each instruction loads its operands into rax / rcx / rdx from the registers and stack words x64alloc.yx assigned.
@@ -14,6 +14,7 @@ import std.io
 import ir
 import backend.x64alloc
 import backend.pe
+import backend.dwarf
 
 // where the image is loaded and where the writable cells start (allocator state, then the global cells)
 const BASE: Int = 4194304
@@ -59,6 +60,8 @@ struct Asm {
   blobs: List<Blob>,
   unsupported: String,
   windows: Bool,
+  debug: Bool,
+  debug_funcs: List<dwarf.Function>,
   win_write: Int,
   win_exit: Int,
   win_syscalls: List<Int>,
@@ -4272,7 +4275,7 @@ fn drop_arguments(a: mut Asm, count: Int) {
 
 fn instruction(a: mut Asm, p: view ir.Program, rt: view Runtime, f: mut Frame, i: view ir.Inst) {
   match i.kind {
-    Loc => { f.location = i.n }
+    Loc => { if i.n >= 0 { f.location = i.n } }
     Const => {
       let home = a.home.at(i.d)
       if home >= 0 && home < x64alloc.SPILLED { small_constant(a, home, i.n) } else if home >= x64alloc.SPILLED || home <= x64alloc.FLOAT {
@@ -4845,7 +4848,12 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
   // as for loops: start on a 16-byte boundary
   while a.code.len() % 16 != 0 { byte(a, 144) }
   bind(a, rt.funcs.at(index))
-  early_return(a, p.functions.at(index))
+  var debug = dwarf.function(index, a.code.len())
+  if a.debug {
+    for k in 0..f.slots.len() { debug.slots.push(f.slots.at(k)) }
+    dwarf.row(debug.frames, a.code.len() + 1, dwarf.CFA_PUSHED)
+    dwarf.row(debug.frames, a.code.len() + 4, dwarf.CFA_FRAME)
+  } else { early_return(a, p.functions.at(index)) }
   op(a, "55 48 89 e5")
   f.size = (words + 1) / 2 * 16
   if a.windows && f.size >= 4096 {
@@ -4867,7 +4875,7 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
   // blocks that only jump on are not emitted: what jumps to them jumps past them
   var trampoline = List<Bool>.new()
   for b in 0..p.functions.at(index).blocks.len() {
-    trampoline.push(b > 0 && is_trampoline(a, p.functions.at(index), b))
+    trampoline.push(!a.debug && b > 0 && is_trampoline(a, p.functions.at(index), b))
   }
   var skipped = List<Bool>.new()
   for b in 0..p.functions.at(index).blocks.len() { skipped.push(trampoline.at(b)) }
@@ -4892,6 +4900,7 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
     }
     bind(a, f.blocks.at(b))
     f.location = 0
+    if a.debug { dwarf.row(debug.frames, a.code.len(), dwarf.CFA_FRAME) }
     // positions as x64alloc.yx counts them
     at = at + 1
     let count = p.functions.at(index).blocks.at(b).insts.len()
@@ -4906,6 +4915,16 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
       _ => {}
     }
     for k in 0..count {
+      if a.debug {
+        let i = p.functions.at(index).blocks.at(b).insts.at(k)
+        match i.kind {
+          Loc => {
+            if i.n < 0 { dwarf.row(debug.scopes, a.code.len(), -1 - i.n) }
+            else { dwarf.row(debug.lines, a.code.len(), i.n) }
+          }
+          _ => {}
+        }
+      }
       if k == count - 1 && condition >= 0 {
         if p.functions.at(index).blocks.at(b).insts.at(k).name.starts_with("FL") {
           float_get(a, 0, p.functions.at(index).blocks.at(b).insts.at(k).a)
@@ -4950,7 +4969,7 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
         let next = following.at(b)
         var then_copy = -1
         var else_copy = -1
-        if !trampoline.at(yes) && !trampoline.at(no) {
+        if !a.debug && !trampoline.at(yes) && !trampoline.at(no) {
           then_copy = lone_copy(a, function, yes, no)
           else_copy = lone_copy(a, function, no, yes)
         }
@@ -4974,10 +4993,15 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
       Return(v) => {
         if v >= 0 { get(a, RAX, v) }
         for k in 0..saved.len() { load_frame(a, saved.at(k), -8 * (k + 1)) }
+        if a.debug { dwarf.row(debug.frames, a.code.len() + 1, dwarf.CFA_ENTRY) }
         op(a, "c9 c3")
       }
       Unreachable => { op(a, "0f 0b") }
     }
+  }
+  if a.debug && f.sites.len() > 0 {
+    dwarf.row(debug.frames, a.code.len(), dwarf.CFA_FRAME)
+    if debug.scopes.len() > 0 { dwarf.row(debug.scopes, a.code.len(), 0) }
   }
   for k in 0..f.sites.len() {
     bind(a, f.sites.at(k).label)
@@ -4995,6 +5019,10 @@ fn function(a: mut Asm, p: view ir.Program, rt: view Runtime, index: Int) {
     }
     if f.lib { position_of_caller(a, rt.workers) } else { position(a, where) }
     jmp(a, rt.panic_exit)
+  }
+  if a.debug {
+    debug.end = a.code.len()
+    a.debug_funcs.push(move debug)
   }
 }
 
@@ -5322,10 +5350,19 @@ fn die(message: view String, code: Int) {
 
 fn main() {
   let args = env.args()
-  let debug = args.len() == 5 && args.at(4) == "--debug-alloc"
-  let windows = args.len() == 5 && args.at(4) == "--windows"
-  if !(args.len() == 4 || debug || windows) || args.at(2) != "-o" {
-    die("usage: x64 FILE.ir -o BIN [--debug-alloc|--windows]", 2)
+  var debug = false
+  var windows = false
+  var symbols = false
+  var valid = args.len() >= 4
+  for i in 4..args.len() {
+    let arg = args.at(i)
+    if arg == "--debug-alloc" && !debug { debug = true }
+    else if arg == "--windows" && !windows { windows = true }
+    else if arg == "--dwarf" && !symbols { symbols = true }
+    else { valid = false }
+  }
+  if !valid || (windows && (debug || symbols)) || args.at(2) != "-o" {
+    die("usage: x64 FILE.ir -o BIN [--debug-alloc] [--dwarf] [--windows]", 2)
   }
   var program = ir.empty()
   match fs.read_to_string(args.at(1)) {
@@ -5346,6 +5383,7 @@ fn main() {
     fixes: List<Fix>.new(),
     blobs: List<Blob>.new(),
     unsupported: String.new(),
+    debug: symbols && program.externs.len() == 0, debug_funcs: List<dwarf.Function>.new(),
     windows: windows, win_exit: -1, win_write: -1, win_park: -1, win_wake: -1, text_size: 0, arguments: false,
     win_data: List<Int>.new(), win_externs: List<Int>.new(), win_stdout: -1, win_syscalls: List<Int>.new(), imports: List<Int>.new(),
     home: List<Int>.new(),
@@ -5368,7 +5406,12 @@ fn main() {
   } else {
     patch(a)
     if a.unsupported.len() > 0 { die("unsupported: {a.unsupported}", 3) }
-    if program.externs.len() == 0 { out = image(a.code, entry) } else { out = dynamic_image(program, a.code, entry) }
+    if program.externs.len() == 0 {
+      out = image(a.code, entry)
+      if a.debug { dwarf.append(out, program, a.debug_funcs, BASE + HEADERS, HEADERS, a.text_size) }
+    } else {
+      out = dynamic_image(program, a.code, entry)
+    }
   }
   match fs.write_bytes(args.at(3), out) {
     Err(e) => { die(e.message, 2) }

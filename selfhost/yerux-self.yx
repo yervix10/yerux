@@ -36,6 +36,7 @@ struct Build {
   stage: Bool,
   debug: Bool,
   debug_alloc: Bool,
+  dwarf: Bool,
   optimize: Bool,
   full_ir: Bool,
 }
@@ -1007,6 +1008,10 @@ fn compile_cached(build: view Build, source: view String, entry: view String,
       if !build.full_ir { args.push(String.from("--brief")) }
       if build.optimize { args.push(String.from("--optimize")) }
     }
+    if mode == "native" && build.dwarf {
+      args.push(String.from("--dwarf"))
+      if build.optimize { args.push(String.from("--optimize")) }
+    }
     match invoke(lower, args, "lowering {source}") {
       None => { return false }
       Some(ir) => {
@@ -1019,6 +1024,7 @@ fn compile_cached(build: view Build, source: view String, entry: view String,
     args.push(String.from("-o"))
     args.push(String.from(exe))
     if build.debug_alloc { args.push(String.from("--debug-alloc")) }
+    if build.dwarf { args.push(String.from("--dwarf")) }
     if build.windows { args.push(String.from("--windows")) }
     match invoke(path.join(build.stages, build.native_emitter), args, "emitting a native executable for {source}") {
       None => { return false }
@@ -1600,7 +1606,7 @@ fn run_blocks(cli: view List<String>) -> Int {
           packages: copy_packages(packages), overlays: List<SourceOverlay>.new(), routes: String.new(), imported: String.new(),
           work: created.slice(0, created.len() - 1), seen: List<String>.new(), object_files: List<String>.new(),
           separate_cache: String.new(),
-          keep_c: false, diagnostics: false, stage: false, debug: false, debug_alloc: false, optimize: optimize, full_ir: false,
+          keep_c: false, diagnostics: false, stage: false, debug: false, debug_alloc: false, dwarf: false, optimize: optimize, full_ir: false,
         }
         block_file(build, source, shown, filter, mode, runs, counts)
         args.clear()
@@ -1854,7 +1860,7 @@ fn run_lsp_check(cli: view List<String>) -> Int {
         runtime: path.join(stages, "runtime"), stages: String.from(stages), native_emitter: String.new(), windows: false,
         root: path.parent(filename), packages: move packages, overlays: move overlays, routes: String.new(), imported: String.new(),
         separate_cache: String.new(),
-        work: created.trim_end(), seen: List<String>.new(), object_files: List<String>.new(), keep_c: false, diagnostics: true, stage: false, debug: false, debug_alloc: false, optimize: false, full_ir: false,
+        work: created.trim_end(), seen: List<String>.new(), object_files: List<String>.new(), keep_c: false, diagnostics: true, stage: false, debug: false, debug_alloc: false, dwarf: false, optimize: false, full_ir: false,
       }
       // '@' cannot appear in an import name, so this key cannot shadow a module.
       var status = 1
@@ -2198,6 +2204,7 @@ fn main() {
   var keep_c = false
   var debug = false
   var debug_alloc = false
+  var dwarf = false
   var release = false
   var no_opt = false
   var full_ir = false
@@ -2235,6 +2242,7 @@ fn main() {
     else if arg == "--keep-c" { keep_c = true }
     else if arg == "--separate" && mode == "build" { separate = true }
     else if arg == "--debug" { debug = true }
+    else if arg == "--dwarf" && mode == "build" { dwarf = true }
     else if arg == "--native-debug-alloc" && mode == "build" { debug_alloc = true }
     else if arg == "--release" { release = true }
     else if arg == "--no-opt" { no_opt = true }
@@ -2303,6 +2311,11 @@ fn main() {
     if emitter.len() == 0 { env.exit(2); return }
     if target == "x86-64" || windows { emitter = String.from("x64") }
     else if target == "aarch64" { emitter = String.from("a64") }
+    if dwarf && (emitter != "x64" || windows) {
+      report("--dwarf", "requires the Linux x86-64 native backend")
+      env.exit(2)
+      return
+    }
     if debug_alloc && (emitter != "x64" || windows) {
       report("--native-debug-alloc", "requires the Linux x86-64 native backend")
       env.exit(2)
@@ -2310,6 +2323,10 @@ fn main() {
     }
     let status = check_native(stages, runtime, emitter)
     if status != 0 { env.exit(status); return }
+  } else if dwarf {
+    report("--dwarf", "requires the Linux x86-64 native backend")
+    env.exit(2)
+    return
   } else if debug_alloc {
     report("--native-debug-alloc", "requires the Linux x86-64 native backend")
     env.exit(2)
@@ -2413,12 +2430,13 @@ fn main() {
         // Object paths are passed to the compiler, where a leading '-' would be an option.
         if !path.is_absolute(separate_cache) { separate_cache = "./{separate_cache}" }
       }
+      let native_dwarf = dwarf || (debug && emitter == "x64" && !windows)
       var build = Build {
         runtime: move runtime, stages: move stages, native_emitter: move emitter, windows: windows, root: path.parent(input),
         packages: move packages, overlays: List<SourceOverlay>.new(), routes: String.new(), imported: String.new(),
         work: created.slice(0, created.len() - 1), seen: List<String>.new(), object_files: List<String>.new(),
         separate_cache: move separate_cache,
-        keep_c: keep_c, diagnostics: false, stage: stage, debug: debug, debug_alloc: debug_alloc, optimize: !(debug || no_opt), full_ir: full_ir,
+        keep_c: keep_c, diagnostics: false, stage: stage, debug: debug, debug_alloc: debug_alloc, dwarf: native_dwarf, optimize: !(debug || no_opt), full_ir: full_ir,
       }
       if run { output = path.join(build.work, "run") }
       var status = 1

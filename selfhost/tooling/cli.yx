@@ -5,7 +5,7 @@ const COMMANDS: Text = "add ast-expr ast-file ast-stmt bench build c check compl
 const TEMPLATES: Text = "yoke yawl yurt yarrow yonder lib cli"
 
 fn build_flags() -> String {
-  return String.from("--debug --release --no-opt --native --backend-c --separate --native-debug-alloc --target --runtime --locked --obj")
+  return String.from("--debug --dwarf --release --no-opt --native --backend-c --separate --native-debug-alloc --target --runtime --locked --obj")
 }
 
 fn flags(command: view String) -> String {

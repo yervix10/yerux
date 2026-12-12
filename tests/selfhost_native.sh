@@ -9,6 +9,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ROOT="$PWD"; source tests/native_bin.sh
 driver=$(native_bin) || exit 2
+YERUX_GDB_BIN="$driver" bash tests/gdb_native.sh
 export YX_IO_TEST=hello_env
 "$driver" build selfhost/native.yx -o "$tmp/native" >/dev/null
 

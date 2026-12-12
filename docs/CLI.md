@@ -72,7 +72,7 @@ yerux build FILE.yx [-o OUT] [--native] [--target linux|aarch64|windows] [--debu
 ```
 
 Without --native the C backend is used (the C compiler is $YERUX_CC, else the first of cc, gcc, clang that runs; without one the native backend is used). --native emits a static ELF/PE directly. --target aarch64 builds a Linux AArch64 ELF, --target windows a PE32+ .exe. --debug is a native build with DWARF and no optimization, --release the default. --native-debug-alloc reports allocations on stderr at exit. With no FILE and a yerux.toml in the directory the project is built (--locked: fail when yerux.lock is out of date).
-On Linux, `yerux --selfhost build [FILE.yx|PROJECT_DIR|yerux.toml] [--locked]` uses the installed selfhost driver and package companion. The installed driver emits native Linux ELF by default, or uses C with --backend-c. Selfhost project builds default to target/NAME.
+On Linux, `yerux --selfhost build [FILE.yx|PROJECT_DIR|yerux.toml] [--locked]` uses the installed selfhost driver and package companion. The installed driver emits native Linux ELF by default, or uses C with --backend-c. Selfhost project builds default to target/NAME. For static Linux x86-64 builds, --dwarf adds GDB symbols, source locations and variables. --debug also disables IR optimization.
 
 
 ## `run`

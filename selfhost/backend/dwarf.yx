@@ -1,0 +1,576 @@
+// DWARF 4 for the Linux x86-64 ELF emitter. Debug data and the section table are outside the loadable image.
+import ir
+import std.env
+
+pub const CFA_ENTRY: Int = 0
+pub const CFA_PUSHED: Int = 1
+pub const CFA_FRAME: Int = 2
+
+pub struct Row { at: Int, value: Int }
+
+pub struct Function {
+  index: Int,
+  start: Int,
+  end: Int,
+  slots: List<Int>,
+  lines: List<Row>,
+  scopes: List<Row>,
+  frames: List<Row>,
+}
+
+pub fn function(index: Int, start: Int) -> Function {
+  return Function {
+    index: index, start: start, end: start,
+    slots: List<Int>.new(), lines: List<Row>.new(), scopes: List<Row>.new(), frames: List<Row>.new(),
+  }
+}
+
+fn byte(out: mut List<UInt8>, value: Int) { out.push(value.to_uint8()) }
+
+fn bytes(out: mut List<UInt8>, values: view List<UInt8>) {
+  for i in 0..values.len() { out.push(values.at(i)) }
+}
+
+fn sequence<const N: Int>(out: mut List<UInt8>, values: view [Int; N]) {
+  for i in 0..values.len() { byte(out, values[i]) }
+}
+
+fn le(out: mut List<UInt8>, value: Int, size: Int) {
+  var rest = value
+  for i in 0..size {
+    byte(out, rest % 256)
+    rest = rest / 256
+  }
+}
+
+fn patch(out: mut List<UInt8>, at: Int, value: Int, size: Int) {
+  var rest = value
+  for i in 0..size {
+    out.set(at + i, (rest % 256).to_uint8())
+    rest = rest / 256
+  }
+}
+
+fn uleb(out: mut List<UInt8>, value: Int) {
+  var rest = value
+  while rest >= 128 {
+    byte(out, (rest % 128) + 128)
+    rest = rest / 128
+  }
+  byte(out, rest)
+}
+
+fn sleb(out: mut List<UInt8>, value: Int) {
+  var rest = value
+  while true {
+    var low = rest % 128
+    if low < 0 { low = low + 128 }
+    rest = (rest - low) / 128
+    if (rest == 0 && low < 64) || (rest == -1 && low >= 64) {
+      byte(out, low)
+      return
+    }
+    byte(out, low + 128)
+  }
+}
+
+fn string(out: mut List<UInt8>, value: view String) {
+  for i in 0..value.len() { byte(out, value.byte(i)) }
+  byte(out, 0)
+}
+
+fn align(out: mut List<UInt8>, size: Int) {
+  while out.len() % size != 0 { byte(out, 0) }
+}
+
+// DIE codes. Attribute numbers and DW_FORM encodings are in the abbreviation table.
+const CU: Int = 1
+const FUNCTION: Int = 2
+const PARAMETER: Int = 3
+const LOCAL: Int = 4
+const SCOPE: Int = 5
+const BASE_TYPE: Int = 6
+const STRUCT_TYPE: Int = 7
+const MEMBER: Int = 8
+const ENUM_TYPE: Int = 9
+const ENUMERATOR: Int = 10
+const POINTER: Int = 11
+const ARRAY: Int = 12
+const SUBRANGE: Int = 13
+const VARIANT_PART: Int = 14
+const VARIANT: Int = 15
+
+fn abbreviation<const N: Int>(out: mut List<UInt8>, code: Int, tag: Int, children: Int, attributes: view [Int; N]) {
+  uleb(out, code)
+  uleb(out, tag)
+  byte(out, children)
+  for i in 0..attributes.len() { uleb(out, attributes[i]) }
+  sequence(out, [0, 0])
+}
+
+fn abbreviations() -> List<UInt8> {
+  var out = List<UInt8>.new()
+  abbreviation(out, CU, 0x11, 1, [0x25, 0x08, 0x13, 0x05, 0x03, 0x08, 0x1b, 0x08, 0x11, 0x01, 0x12, 0x07, 0x10, 0x17])
+  abbreviation(out, FUNCTION, 0x2e, 1, [0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3f, 0x19, 0x40, 0x18])
+  abbreviation(out, PARAMETER, 0x05, 0, [0x03, 0x08, 0x49, 0x13, 0x02, 0x17])
+  abbreviation(out, LOCAL, 0x34, 0, [0x03, 0x08, 0x49, 0x13, 0x02, 0x18])
+  abbreviation(out, SCOPE, 0x0b, 1, [0x55, 0x17])
+  abbreviation(out, BASE_TYPE, 0x24, 0, [0x03, 0x08, 0x0b, 0x0f, 0x3e, 0x0b])
+  abbreviation(out, STRUCT_TYPE, 0x13, 1, [0x03, 0x08, 0x0b, 0x0f])
+  abbreviation(out, MEMBER, 0x0d, 0, [0x03, 0x08, 0x49, 0x13, 0x38, 0x0f])
+  abbreviation(out, ENUM_TYPE, 0x04, 1, [0x03, 0x08, 0x0b, 0x0f, 0x49, 0x13])
+  abbreviation(out, ENUMERATOR, 0x28, 0, [0x03, 0x08, 0x1c, 0x0f])
+  abbreviation(out, POINTER, 0x0f, 0, [0x49, 0x13, 0x0b, 0x0f])
+  abbreviation(out, ARRAY, 0x01, 1, [0x49, 0x13, 0x51, 0x0f])
+  abbreviation(out, SUBRANGE, 0x21, 0, [0x37, 0x0f])
+  abbreviation(out, VARIANT_PART, 0x33, 1, [0x15, 0x13])
+  abbreviation(out, VARIANT, 0x19, 1, [0x16, 0x0f])
+  byte(out, 0)
+  return out
+}
+
+struct Member { name: String, typ: Int, offset: Int }
+struct Type {
+  kind: String, name: String, size: Int, extra: Int, count: Int,
+  members: List<Member>, variants: List<Member>,
+}
+struct Binding { name: String, owner: Int, parent: Int, slot: Int, indirect: Bool, typ: Int }
+struct Metadata { types: List<Type>, bindings: List<Binding>, declarations: List<Int> }
+
+fn number(row: view List<String>, column: Int) -> Int {
+  var value = 0
+  let parsed = row.at(column).parse_int(value)
+  return value
+}
+
+fn metadata(p: view ir.Program) -> Metadata {
+  var data = Metadata { types: List<Type>.new(), bindings: List<Binding>.new(), declarations: List<Int>.new() }
+  for i in 0..p.functions.len() { data.declarations.push(0) }
+  data.bindings.push(Binding { name: String.new(), owner: -1, parent: -1, slot: -1, indirect: false, typ: -1 })
+  for i in 0..p.debug.len() {
+    let row = p.debug.at(i).split("\t")
+    let id = number(row, 1)
+    let tag = row.at(0)
+    if tag == "decl" {
+      data.declarations.set(id, number(row, 2))
+      continue
+    }
+    if tag == "binding" {
+      data.bindings.push(Binding {
+        name: String.from(row.at(7)), owner: number(row, 2), parent: number(row, 3),
+        slot: number(row, 4), indirect: number(row, 5) != 0, typ: number(row, 6),
+      })
+      continue
+    }
+    while data.types.len() <= id {
+      data.types.push(Type {
+        kind: String.new(), name: String.new(), size: 0, extra: 0, count: 0,
+        members: List<Member>.new(), variants: List<Member>.new(),
+      })
+    }
+    if tag == "type" {
+      data.types.at(id).kind = String.from(row.at(2))
+      data.types.at(id).name = String.from(row.at(3))
+      data.types.at(id).size = number(row, 4)
+      data.types.at(id).extra = number(row, 5)
+    } else if tag == "member" {
+      data.types.at(id).members.push(Member { name: String.from(row.at(2)), typ: number(row, 3), offset: number(row, 4) })
+    } else if tag == "enumerator" {
+      data.types.at(id).variants.push(Member { name: String.from(row.at(2)), typ: -1, offset: 0 })
+    } else if tag == "case" {
+      data.types.at(id).variants.push(Member { name: String.from(row.at(2)), typ: number(row, 3), offset: 8 })
+    } else if tag == "count" {
+      data.types.at(id).count = number(row, 2)
+    }
+  }
+  return data
+}
+
+struct Dies { info: List<UInt8>, ranges: List<UInt8>, locs: List<UInt8>, refs: List<Row> }
+
+fn named(d: mut Dies, code: Int, name: view String) {
+  uleb(d.info, code)
+  string(d.info, name)
+}
+
+fn type_ref(d: mut Dies, typ: Int) {
+  d.refs.push(Row { at: d.info.len(), value: typ })
+  le(d.info, 0, 4)
+}
+
+fn member(d: mut Dies, name: view String, typ: Int, offset: Int) {
+  named(d, MEMBER, name)
+  type_ref(d, typ)
+  uleb(d.info, offset)
+}
+
+fn emit_type(d: mut Dies, typ: view Type) {
+  let kind = String.from(typ.kind)
+  if kind == "base" {
+    named(d, BASE_TYPE, typ.name)
+    uleb(d.info, typ.size)
+    byte(d.info, typ.extra)
+  } else if kind == "pointer" {
+    byte(d.info, POINTER)
+    type_ref(d, typ.extra)
+    uleb(d.info, typ.size)
+  } else if kind == "array" {
+    byte(d.info, ARRAY)
+    type_ref(d, typ.extra)
+    uleb(d.info, typ.size)
+    byte(d.info, SUBRANGE)
+    uleb(d.info, typ.count)
+    byte(d.info, 0)
+  } else if kind == "enum" {
+    named(d, ENUM_TYPE, typ.name)
+    uleb(d.info, typ.size)
+    type_ref(d, typ.extra)
+    for i in 0..typ.variants.len() {
+      named(d, ENUMERATOR, typ.variants.at(i).name)
+      uleb(d.info, i)
+    }
+    byte(d.info, 0)
+  } else {
+    named(d, STRUCT_TYPE, typ.name)
+    uleb(d.info, typ.size)
+    for i in 0..typ.members.len() {
+      let field = typ.members.at(i)
+      member(d, field.name, field.typ, field.offset)
+    }
+    if kind == "variant" {
+      let tag = d.info.len()
+      member(d, "tag", typ.extra, 0)
+      byte(d.info, VARIANT_PART)
+      le(d.info, tag, 4)
+      for i in 0..typ.variants.len() {
+        byte(d.info, VARIANT)
+        uleb(d.info, i)
+        let variant = typ.variants.at(i)
+        if variant.typ >= 0 { member(d, variant.name, variant.typ, variant.offset) }
+        byte(d.info, 0)
+      }
+      byte(d.info, 0)
+    }
+    byte(d.info, 0)
+  }
+}
+
+struct Range { start: Int, end: Int }
+
+fn add_range(ranges: mut List<Range>, start: Int, end: Int) {
+  if ranges.len() > 0 && ranges.at(ranges.len() - 1).end == start {
+    ranges.at(ranges.len() - 1).end = end
+  } else {
+    ranges.push(Range { start: start, end: end })
+  }
+}
+
+fn put_range(out: mut List<UInt8>, start: Int, end: Int) {
+  le(out, start, 8)
+  le(out, end, 8)
+}
+
+fn location(f: view Function, binding: view Binding) -> List<UInt8> {
+  var expr = List<UInt8>.new()
+  byte(expr, 0x91) // DW_OP_fbreg; the CFA is rbp + 16 once the frame exists
+  sleb(expr, f.slots.at(binding.slot) - 16)
+  if binding.indirect { byte(expr, 0x06) } // DW_OP_deref
+  return expr
+}
+
+fn emit_bindings(d: mut Dies, f: view Function, data: view Metadata) {
+  if f.scopes.len() == 0 { return }
+  var first = 1
+  while first < data.bindings.len() && data.bindings.at(first).owner != f.index { first = first + 1 }
+  var past = first
+  while past < data.bindings.len() && data.bindings.at(past).owner == f.index { past = past + 1 }
+  // Index zero is the function scope; each local extends the scope of its predecessor.
+  var ranges = List<List<Range>>.new()
+  var children = List<List<Int>>.new()
+  for i in 0..(past - first + 1) {
+    ranges.push(List<Range>.new())
+    children.push(List<Int>.new())
+  }
+  for i in 0..f.scopes.len() {
+    let start = f.scopes.at(i).at
+    var end = f.end
+    if i + 1 < f.scopes.len() { end = f.scopes.at(i + 1).at }
+    if start == end { continue }
+    var scope_id = f.scopes.at(i).value
+    while scope_id > 0 {
+      add_range(ranges.at(scope_id - first + 1), start, end)
+      scope_id = data.bindings.at(scope_id).parent
+    }
+    add_range(ranges.at(0), start, end)
+  }
+  for i in first..past {
+    let binding = data.bindings.at(i)
+    if binding.parent < 0 {
+      named(d, PARAMETER, binding.name)
+      type_ref(d, binding.typ)
+      le(d.info, d.locs.len(), 4)
+      let expr = location(f, binding)
+      for k in 0..ranges.at(0).len() {
+        let range = ranges.at(0).at(k)
+        put_range(d.locs, range.start, range.end)
+        le(d.locs, expr.len(), 2)
+        bytes(d.locs, expr)
+      }
+      put_range(d.locs, 0, 0)
+    } else if ranges.at(i - first + 1).len() > 0 {
+      var parent = 0
+      if binding.parent > 0 { parent = binding.parent - first + 1 }
+      children.at(parent).push(i)
+    }
+  }
+  var work = List<Int>.new()
+  var parent = 0
+  while true {
+    let kids = children.at(parent)
+    var i = kids.len()
+    while i > 0 { i = i - 1; work.push(kids.at(i)) }
+    parent = -1
+    while work.len() > 0 && parent < 0 {
+      let scope_id = work.at(work.len() - 1)
+      let removed = work.pop()
+      if scope_id == 0 {
+        byte(d.info, 0)
+        continue
+      }
+      parent = scope_id - first + 1
+      byte(d.info, SCOPE)
+      le(d.info, d.ranges.len(), 4)
+      let covered = ranges.at(parent)
+      for j in 0..covered.len() { put_range(d.ranges, covered.at(j).start, covered.at(j).end) }
+      put_range(d.ranges, 0, 0)
+      let binding = data.bindings.at(scope_id)
+      named(d, LOCAL, binding.name)
+      type_ref(d, binding.typ)
+      let expr = location(f, binding)
+      uleb(d.info, expr.len())
+      bytes(d.info, expr)
+      work.push(0)
+    }
+    if parent < 0 { break }
+  }
+}
+
+fn debug_info(p: view ir.Program, funcs: view List<Function>, data: view Metadata, address: Int, size: Int) -> Dies {
+  var d = Dies { info: List<UInt8>.new(), ranges: List<UInt8>.new(), locs: List<UInt8>.new(), refs: List<Row>.new() }
+  le(d.info, 0, 4) // unit length
+  le(d.info, 4, 2) // version
+  le(d.info, 0, 4) // abbrev offset
+  byte(d.info, 8) // address size
+  named(d, CU, "yerux selfhost native backend")
+  le(d.info, 2, 2) // DW_LANG_C, for GDB's expression syntax
+  string(d.info, p.files.at(0))
+  let cwd = env.current_dir().unwrap_or(String.new())
+  string(d.info, cwd)
+  le(d.info, address, 8)
+  le(d.info, size, 8)
+  le(d.info, 0, 4) // stmt_list offset
+  for i in 0..funcs.len() {
+    let f = funcs.at(i)
+    named(d, FUNCTION, p.functions.at(f.index).name)
+    le(d.info, address + f.start, 8)
+    le(d.info, f.end - f.start, 8)
+    sequence(d.info, [1, 0x9c]) // DW_OP_call_frame_cfa
+    emit_bindings(d, f, data)
+    byte(d.info, 0)
+  }
+  var offsets = List<Int>.new()
+  for i in 0..data.types.len() {
+    offsets.push(d.info.len())
+    emit_type(d, data.types.at(i))
+  }
+  for i in 0..d.refs.len() {
+    patch(d.info, d.refs.at(i).at, offsets.at(d.refs.at(i).value), 4)
+  }
+  byte(d.info, 0)
+  patch(d.info, 0, d.info.len() - 4, 4)
+  return d
+}
+
+pub fn row(rows: mut List<Row>, at: Int, value: Int) {
+  if rows.len() > 0 && rows.at(rows.len() - 1).at == at {
+    rows.at(rows.len() - 1).value = value
+  } else {
+    rows.push(Row { at: at, value: value })
+  }
+}
+
+fn debug_line(p: view ir.Program, funcs: view List<Function>, declarations: view List<Int>, address: Int) -> List<UInt8> {
+  var out = List<UInt8>.new()
+  le(out, 0, 4)
+  le(out, 4, 2)
+  le(out, 0, 4)
+  // Instruction size, max ops, is_stmt, signed line base, line range, opcode base, standard operands.
+  sequence(out, [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])
+  for i in 0..p.files.len() {
+    string(out, p.files.at(i))
+    sequence(out, [0, 0, 0])
+  }
+  byte(out, 0)
+  patch(out, 6, out.len() - 10, 4)
+  for i in 0..funcs.len() {
+    let f = funcs.at(i)
+    let declaration = declarations.at(f.index)
+    if f.lines.len() == 0 && declaration == 0 { continue }
+    sequence(out, [0, 9, 2]) // DW_LNE_set_address
+    le(out, address + f.start, 8)
+    var at = f.start
+    var file = 1
+    var line = 1
+    var column = 0
+    var prologue = false
+    for j in 0..(f.lines.len() + 1) {
+      var entry = Row { at: f.start, value: declaration }
+      if j > 0 { entry = f.lines.at(j - 1) }
+      if entry.at >= f.end { break }
+      let site = p.locations.at(entry.value)
+      if site.line < 1 { continue }
+      if entry.at > at {
+        byte(out, 2) // advance_pc
+        uleb(out, entry.at - at)
+        at = entry.at
+      }
+      if site.file + 1 != file {
+        file = site.file + 1
+        byte(out, 4) // set_file
+        uleb(out, file)
+      }
+      if site.line != line {
+        byte(out, 3) // advance_line
+        sleb(out, site.line - line)
+        line = site.line
+      }
+      if site.column != column {
+        column = site.column
+        byte(out, 5) // set_column
+        uleb(out, column)
+      }
+      if !prologue && at > f.start {
+        byte(out, 10) // set_prologue_end
+        prologue = true
+      }
+      byte(out, 1) // copy
+    }
+    byte(out, 2)
+    uleb(out, f.end - at)
+    sequence(out, [0, 1, 1]) // DW_LNE_end_sequence
+  }
+  patch(out, 0, out.len() - 4, 4)
+  return out
+}
+
+fn debug_frame(funcs: view List<Function>, address: Int) -> List<UInt8> {
+  var out = List<UInt8>.new()
+  le(out, 0, 4)
+  le(out, 0xffffffff, 4) // CIE id
+  sequence(out, [1, 0, 1]) // version, augmentation, code alignment
+  sleb(out, -8) // data alignment
+  sequence(out, [16, 0x0c, 7, 8, 0x90, 1]) // return register RIP; CFA rsp + 8, RIP saved at CFA - 8
+  align(out, 8)
+  patch(out, 0, out.len() - 4, 4)
+  for i in 0..funcs.len() {
+    let f = funcs.at(i)
+    let length = out.len()
+    le(out, 0, 4)
+    le(out, 0, 4) // CIE offset
+    le(out, address + f.start, 8)
+    le(out, f.end - f.start, 8)
+    var at = f.start
+    var state = CFA_ENTRY
+    for j in 0..f.frames.len() {
+      let entry = f.frames.at(j)
+      if state == entry.value { continue }
+      let distance = entry.at - at
+      if distance > 0 && distance < 64 { byte(out, 0x40 + distance) }
+      else if distance >= 64 { byte(out, 4); le(out, distance, 4) } // advance_loc4
+      at = entry.at
+      state = entry.value
+      if state == CFA_ENTRY { sequence(out, [0x0c, 7, 8, 0xc6]) }
+      else if state == CFA_PUSHED { sequence(out, [0x0e, 16, 0x86, 2]) }
+      else { sequence(out, [0x0c, 6, 16, 0x86, 2]) }
+    }
+    align(out, 8)
+    patch(out, length, out.len() - length - 4, 4)
+  }
+  return out
+}
+
+struct Section {
+  name: String, kind: Int, flags: Int, address: Int, offset: Int, size: Int,
+  link: Int, info: Int, alignment: Int, entry: Int,
+}
+
+fn section(sections: mut List<Section>, elf: mut List<UInt8>, name: view String, kind: Int,
+           contents: view List<UInt8>, alignment: Int, link: Int, info: Int, entry: Int) {
+  align(elf, alignment)
+  sections.push(Section {
+    name: String.from(name), kind: kind, flags: 0, address: 0, offset: elf.len(), size: contents.len(),
+    link: link, info: info, alignment: alignment, entry: entry,
+  })
+  bytes(elf, contents)
+}
+
+pub fn append(elf: mut List<UInt8>, p: view ir.Program, funcs: view List<Function>, address: Int, offset: Int, size: Int) {
+  if funcs.len() == 0 { return }
+  let data = metadata(p)
+  let d = debug_info(p, funcs, data, address, size)
+  var symbols = List<UInt8>.new()
+  var names = List<UInt8>.new()
+  le(symbols, 0, 24)
+  byte(names, 0)
+  for i in 0..funcs.len() {
+    let f = funcs.at(i)
+    le(symbols, names.len(), 4)
+    string(names, p.functions.at(f.index).name)
+    sequence(symbols, [0x12, 0]) // STB_GLOBAL | STT_FUNC
+    le(symbols, 1, 2) // .text
+    le(symbols, address + f.start, 8)
+    le(symbols, f.end - f.start, 8)
+  }
+  var headers = List<Section>.new()
+  headers.push(Section {
+    name: String.from(".text"), kind: 1, flags: 6, address: address, offset: offset, size: size,
+    link: 0, info: 0, alignment: 16, entry: 0,
+  })
+  section(headers, elf, ".debug_abbrev", 1, abbreviations(), 1, 0, 0, 0)
+  section(headers, elf, ".debug_info", 1, d.info, 1, 0, 0, 0)
+  section(headers, elf, ".debug_line", 1, debug_line(p, funcs, data.declarations, address), 1, 0, 0, 0)
+  section(headers, elf, ".debug_frame", 1, debug_frame(funcs, address), 8, 0, 0, 0)
+  section(headers, elf, ".debug_ranges", 1, d.ranges, 8, 0, 0, 0)
+  section(headers, elf, ".debug_loc", 1, d.locs, 8, 0, 0, 0)
+  section(headers, elf, ".symtab", 2, symbols, 8, headers.len() + 2, 1, 24)
+  section(headers, elf, ".strtab", 3, names, 1, 0, 0, 0)
+  var strings = List<UInt8>.new()
+  var offsets = List<Int>.new()
+  byte(strings, 0)
+  for i in 0..headers.len() {
+    offsets.push(strings.len())
+    string(strings, headers.at(i).name)
+  }
+  offsets.push(strings.len())
+  string(strings, ".shstrtab")
+  section(headers, elf, ".shstrtab", 3, strings, 1, 0, 0, 0)
+  align(elf, 8)
+  patch(elf, 40, elf.len(), 8) // e_shoff
+  patch(elf, 58, 64, 2) // e_shentsize
+  patch(elf, 60, headers.len() + 1, 2) // e_shnum, including the null entry
+  patch(elf, 62, headers.len(), 2) // e_shstrndx
+  le(elf, 0, 64)
+  for i in 0..headers.len() {
+    let h = headers.at(i)
+    le(elf, offsets.at(i), 4)
+    le(elf, h.kind, 4)
+    le(elf, h.flags, 8)
+    le(elf, h.address, 8)
+    le(elf, h.offset, 8)
+    le(elf, h.size, 8)
+    le(elf, h.link, 4)
+    le(elf, h.info, 4)
+    le(elf, h.alignment, 8)
+    le(elf, h.entry, 8)
+  }
+}

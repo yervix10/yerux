@@ -4,7 +4,7 @@
 //
 // The textual forms are the ones of src/ir.rs. `yerux ir` (`ir::dump`) is for comparing lowerings: it has no text
 // literals, vtables, extern names, locations or ranges, and prints an extern call like a call. `yerux ir --full`
-// (`ir::dump_full`) adds all of that, which is what a code generator needs; debug information is not included.
+// (`ir::dump_full`) adds all of that, which is what a code generator needs. Native debug builds carry additional debug tables.
 import std.env
 import std.fs
 import std.io
@@ -114,6 +114,8 @@ pub struct Program {
   externs: List<String>,
   links: List<String>,
   functions: List<Function>,
+  // Tab-separated native debug type and binding records. Only produced by lower --dwarf.
+  debug: List<String>,
 }
 
 pub fn empty() -> Program {
@@ -126,6 +128,7 @@ pub fn empty() -> Program {
     externs: List<String>.new(),
     links: List<String>.new(),
     functions: List<Function>.new(),
+    debug: List<String>.new(),
   }
 }
 
@@ -278,6 +281,7 @@ fn show_tables(p: view Program, out: mut String) {
     let name = p.externs.at(i)
     out.push_str("extern {i} {name}\n")
   }
+  for i in 0..p.debug.len() { out.push_str("debug {p.debug.at(i)}\n") }
   for i in 0..p.links.len() {
     let name = p.links.at(i)
     out.push_str("link {name}\n")
@@ -624,6 +628,8 @@ fn table(c: mut Cursor, p: mut Program) -> Bool {
     row_index(c, p.externs.len())
     expect(c, " ")
     p.externs.push(rest(c))
+  } else if eat(c, "debug ") {
+    p.debug.push(rest(c))
   } else if eat(c, "link ") {
     p.links.push(rest(c))
   } else {
