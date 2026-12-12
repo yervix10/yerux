@@ -4,8 +4,8 @@ The [JSON example](../examples/real/json/) reads a UTF-8 document from a file
 or standard input. It runs on Linux x86-64 with the native and C backends.
 
 ```sh
-cargo build --release
-target/release/yerux build examples/real/json/json.yx --native -o /tmp/yerux-json
+Y="${YERUX_BIN:-target/selfhost-native/yerux-self}"   # or any installed yerux
+"$Y" build examples/real/json/json.yx --native -o /tmp/yerux-json
 /tmp/yerux-json --pretty examples/real/json/example.json
 /tmp/yerux-json --check examples/real/json/example.json
 printf '%s\n' '{"hello":["world", true]}' | /tmp/yerux-json --minify
@@ -42,5 +42,5 @@ one-based Unicode character column. CRLF counts as a single line break.
 
 `bash tests/json.sh` runs fixture and round-trip checks on C, native and
 sanitized C builds, including malformed inputs and lexical coordinates.
-It uses the release compiler built by `cargo build --release` or
-`bash tests/run_all.sh`.
+It uses `YERUX_BIN`, by default the compiler in `target/selfhost-native/yerux-self`
+(see [using Yerux without Rust or cc](TOOLCHAIN_FREE.md)).

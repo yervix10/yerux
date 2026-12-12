@@ -1,13 +1,14 @@
 # 1. Installing, `yerux new`, your first program
 
-Yerux is a compiled language; its compiler is a Rust program in this repository (`src/`). You can build it with
-Cargo, or install a release tarball. (A compiler written in Yerux also exists; see
-[using Yerux without Rust or cc](../TOOLCHAIN_FREE.md).)
+Yerux is a compiled language. Install a release tarball, or build the compiler written in Yerux with
+`bash selfhost/bootstrap-native.sh target/selfhost-native` from a signed seed; see
+[using Yerux without Rust or cc](../TOOLCHAIN_FREE.md). (The Rust compiler in `src/` is still needed only to
+produce releases and to run the tests that exercise it.)
 
 ```sh
 git clone <this repository> && cd yerux
-cargo build --release            # produces target/release/yerux
-export PATH="$PWD/target/release:$PATH"
+bash selfhost/bootstrap-native.sh target/selfhost-native   # produces yerux-self
+export PATH="$PWD/target/selfhost-native:$PATH"   # then use `yerux-self` as `yerux`
 ```
 
 To install a release instead (`scripts/release.sh` builds `yerux-<version>-<os>-<arch>.tar.gz`; the standard
