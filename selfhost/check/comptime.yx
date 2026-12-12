@@ -158,7 +158,7 @@ fn store(env: mut Env, id: Int, value: view Value) {
   }
 }
 
-// the elements of the `[..]` list node
+// The elements of the `[..]` list node.
 fn list_items(tree: view List<ast.AstNode>, list: Int) -> List<Int> {
   var out = List<Int>.new()
   var at = list + 1
@@ -294,122 +294,124 @@ fn foreign_type(tree: view List<ast.AstNode>, node: Int) -> Bool {
   return name == "String" || name == "Text" || name == "Float" || name == "List" || name == "Map"
 }
 
-fn call(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
-    env: mut Env, node: Int) -> Value {
-  let name = ast.name_at(tree, node, 0)
-  let args = list_items(tree, ast.child(tree, node, 1))
-  if name == "__comptime" && args.len() == 1 { return eval(m, tree, program, env, args.at(0)) }
-  if name == "assert" && args.len() == 1 {
+fn builtin_call(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int, name: view String, args: view List<Int>) -> Value {
+  if name == "__comptime" { return eval(m, tree, program, env, args.at(0)) }
+  if name == "assert" {
     let holds = scalar(m, tree, program, env, args.at(0))
     if m.state == RUNNING && holds == 0 { return panics(m, node, "assertion failed") }
     return nothing()
   }
-  if name == "assert_eq" && args.len() == 2 {
+  if name == "assert_eq" {
     let a = scalar(m, tree, program, env, args.at(0))
     let b = scalar(m, tree, program, env, args.at(1))
     if m.state == RUNNING && a != b { return panics(m, node, "assertion failed") }
     return nothing()
   }
-  if name == "panic" {
-    var message = String.from("panic")
-    if args.len() == 1 && tree.at(args.at(0)).tag == "Text" { message = "panic: {ast.name_at(tree, args.at(0), 0)}" }
-    return panics(m, node, message)
-  }
+  var message = String.from("panic")
+  if args.len() == 1 && tree.at(args.at(0)).tag == "Text" { message = "panic: {ast.name_at(tree, args.at(0), 0)}" }
+  return panics(m, node, message)
+}
+
+fn scalar_function(tree: view List<ast.AstNode>, program: view Program, name: view String, argc: Int) -> Int {
   var target = -1
   for decl in program.functions {
     if ast.name_at(tree, decl, 0).eq(name) { target = decl }
   }
-  if program.identities.at(node) >= 0 { return give_up(m) }
-  if target < 0 { return unsupported(m, node, "a call to `{name}`", "") }
-  let params = list_items(tree, ast.child(tree, target, 2))
+  if target < 0 { return -1 }
+  let params = ast.child(tree, target, 2)
+  var count = 0
+  var param = params + 1
   var scalars = !foreign_type(tree, ast.child(tree, target, 3))
-  for param in params {
+  while param < tree.at(params).end {
+    count = count + 1
     if tree.at(ast.child(tree, param, 1)).tag != "Own" { scalars = false }
     if foreign_type(tree, ast.child(tree, param, 2)) { scalars = false }
+    param = tree.at(param).end
   }
-  if !scalars || params.len() != args.len() { return unsupported(m, node, "a call to `{name}`", "") }
-  if m.chain.len() >= MAX_DEPTH { return panics(m, node, "compile-time evaluation recursed too deeply") }
+  if !scalars || count != argc { return -1 }
+  return target
+}
+
+fn call_environment(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, target: Int, args: view List<Int>) -> Env {
   var inner = Env { ids: List<Int>.new(), values: List<Value>.new() }
+  let params = list_items(tree, ast.child(tree, target, 2))
   for i in 0..args.len() {
     let value = eval(m, tree, program, env, args.at(i))
     store(inner, program.identities.at(params.at(i)), value)
   }
-  if m.state != RUNNING { return nothing() }
+  return move inner
+}
+
+fn call_site(tree: view List<ast.AstNode>, node: Int, name: view String) -> String {
   var line = String.from("?")
   var at = node + 1
   while at < tree.at(node).end {
     if tree.at(at).tag == "Pos" { line = String.from(tree.at(at + 1).tag) }
     at = tree.at(at).end
   }
-  m.chain.push("called from `{name}` (line {line})")
-  let flow = execute(m, tree, program, inner, ast.child(tree, target, 4))
+  return "called from `{name}` (line {line})"
+}
+
+fn call(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  let name = ast.name_at(tree, node, 0)
+  let args = list_items(tree, ast.child(tree, node, 1))
+  if (args.len() == 1 && (name == "__comptime" || name == "assert")) ||
+      (args.len() == 2 && name == "assert_eq") || name == "panic" {
+    return builtin_call(m, tree, program, env, node, name, args)
+  }
+  if program.identities.at(node) >= 0 { return give_up(m) }
+  let target = scalar_function(tree, program, name, args.len())
+  if target < 0 { return unsupported(m, node, "a call to `{name}`", "") }
+  if m.chain.len() >= MAX_DEPTH { return panics(m, node, "compile-time evaluation recursed too deeply") }
+  var inner = call_environment(m, tree, program, env, target, args)
+  if m.state != RUNNING { return nothing() }
+  m.chain.push(call_site(tree, node, name))
+  let flow = execute_block(m, tree, program, inner, ast.child(tree, target, 4))
   if m.chain.len() > 0 { let done = m.chain.pop() }
   if flow.kind == RETURN { return copy_value(flow.value) }
   return nothing()
 }
 
-fn eval(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
-    env: mut Env, node: Int) -> Value {
-  if !tick(m, node) { return nothing() }
+fn evaluable(m: mut Machine, tree: view List<ast.AstNode>, program: view Program, node: Int) -> Bool {
+  if !tick(m, node) { return false }
   let ty = program.expressions.at(node)
-  if ty == "String" || ty == "Text" || ty == "Float" { return unsupported(m, node, "a value of this type", "") }
+  if ty == "String" || ty == "Text" || ty == "Float" {
+    let ignored = unsupported(m, node, "a value of this type", "")
+    return false
+  }
   // narrower and unsigned integers have their own overflow rules: left to run time
   // a call without a value (`assert`) has no recorded type
   let untyped = (ty == "?" || ty == "") && tree.at(node).tag == "Call"
   if !untyped && ty != "Int" && ty != "Bool" && ty != "Char" && ty != "nothing" && !ty.starts_with("Int<") &&
       !ty.starts_with("Array<") {
-    return give_up(m)
+    let ignored = give_up(m)
+    return false
   }
+  return true
+}
+
+fn literal(tree: view List<ast.AstNode>, node: Int, m: mut Machine) -> Value {
+  let literal = String.from(tree.at(ast.child(tree, node, 0)).tag)
+  if literal == "true" { return number(1) }
+  if literal == "false" { return number(0) }
+  var n = 0
+  if !literal.parse_int(n) { return give_up(m) }
+  return number(n)
+}
+
+fn eval(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  if !evaluable(m, tree, program, node) { return nothing() }
   let tag = String.from(tree.at(node).tag)
-  if tag == "Int" || tag == "Char" || tag == "Bool" {
-    let literal = String.from(tree.at(ast.child(tree, node, 0)).tag)
-    if literal == "true" { return number(1) }
-    if literal == "false" { return number(0) }
-    var n = 0
-    if !literal.parse_int(n) { return give_up(m) }
-    return number(n)
-  }
-  if tag == "Var" {
-    let id = program.identities.at(node)
-    if id < 0 {
-      var constant = 0
-      if ast.fold_const(tree, node, 0).parse_int(constant) { return number(constant) }
-      return give_up(m)
-    }
-    let at = slot_of(env, id)
-    if at < 0 {
-      return unsupported(m, node, "the run-time variable `{ast.name_at(tree, node, 0)}`",
-        "its value is not known while compiling; only variables defined inside the comptime code are")
-    }
-    return copy_value(env.values.at(at))
-  }
+  if tag == "Int" || tag == "Char" || tag == "Bool" { return literal(tree, node, m) }
+  if tag == "Var" { return variable(m, tree, program, env, node) }
   if tag == "Ascribe" { return eval(m, tree, program, env, ast.child(tree, node, 1)) }
-  if tag == "Array" {
-    var items = List<Int>.new()
-    for item in list_items(tree, ast.child(tree, node, 0)) { items.push(scalar(m, tree, program, env, item)) }
-    return Value { kind: ARRAY, n: 0, items: move items }
-  }
-  if tag == "ArrayFill" {
-    let value = scalar(m, tree, program, env, ast.child(tree, node, 0))
-    var size = 0
-    let written = ast.child(tree, node, 1)
-    if !ast.fold_const(tree, written, 0).parse_int(size) || size > 100000 {
-      return give_up(m)
-    }
-    var items = List<Int>.new()
-    for i in 0..size { items.push(value) }
-    return Value { kind: ARRAY, n: 0, items: move items }
-  }
-  if tag == "Un" {
-    let op = ast.name_at(tree, node, 0)
-    let value = scalar(m, tree, program, env, ast.child(tree, node, 1))
-    if m.state != RUNNING { return nothing() }
-    if op == "!" { return truth(value == 0) }
-    if op != "-" { return give_up(m) }
-    var result = 0
-    if !arithmetic("-", 0, value, result) { return panics(m, node, "integer overflow while evaluating a constant") }
-    return number(result)
-  }
+  if tag == "Array" { return array_literal(m, tree, program, env, node) }
+  if tag == "ArrayFill" { return array_fill(m, tree, program, env, node) }
+  if tag == "Un" { return unary(m, tree, program, env, node) }
   if tag == "Bin" { return binary(m, tree, program, env, node) }
   if tag == "Method" { return method(m, tree, program, env, node) }
   if tag == "Call" { return call(m, tree, program, env, node) }
@@ -421,98 +423,182 @@ fn plain(kind: Int) -> Flow { return Flow { kind: kind, label: String.new(), val
 // whether a `break` or `continue` of the body belongs to the loop labelled `label`
 fn mine(flow: view Flow, label: view String) -> Bool { return flow.label == "_" || flow.label == label }
 
-fn execute(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+fn array_fill(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  let value = scalar(m, tree, program, env, ast.child(tree, node, 0))
+  var size = 0
+  let written = ast.child(tree, node, 1)
+  if !ast.fold_const(tree, written, 0).parse_int(size) || size > 100000 {
+    return give_up(m)
+  }
+  var items = List<Int>.new()
+  for i in 0..size { items.push(value) }
+  return Value { kind: ARRAY, n: 0, items: move items }
+}
+
+fn array_literal(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  var items = List<Int>.new()
+  for item in list_items(tree, ast.child(tree, node, 0)) { items.push(scalar(m, tree, program, env, item)) }
+  return Value { kind: ARRAY, n: 0, items: move items }
+}
+
+fn unary(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  let op = ast.name_at(tree, node, 0)
+  let value = scalar(m, tree, program, env, ast.child(tree, node, 1))
+  if m.state != RUNNING { return nothing() }
+  if op == "!" { return truth(value == 0) }
+  if op != "-" { return give_up(m) }
+  var result = 0
+  if !arithmetic("-", 0, value, result) { return panics(m, node, "integer overflow while evaluating a constant") }
+  return number(result)
+}
+
+fn variable(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Value {
+  let id = program.identities.at(node)
+  if id < 0 {
+    var constant = 0
+    if ast.fold_const(tree, node, 0).parse_int(constant) { return number(constant) }
+    return give_up(m)
+  }
+  let at = slot_of(env, id)
+  if at < 0 {
+    return unsupported(m, node, "the run-time variable `{ast.name_at(tree, node, 0)}`",
+      "its value is not known while compiling; only variables defined inside the comptime code are")
+  }
+  return copy_value(env.values.at(at))
+}
+
+fn assign(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  let target = ast.child(tree, node, 0)
+  let value = eval(m, tree, program, env, ast.child(tree, node, 1))
+  if m.state != RUNNING { return plain(RETURN) }
+  if tree.at(target).tag == "Var" { store(env, program.identities.at(target), value) }
+  else if tree.at(target).tag == "Method" && ast.name_at(tree, target, 1).eq("at") {
+    let at = array_slot(m, tree, program, env, ast.child(tree, target, 0))
+    let args = list_items(tree, ast.child(tree, target, 2))
+    if at >= 0 && args.len() == 1 {
+      let index = scalar(m, tree, program, env, args.at(0))
+      if m.state == RUNNING { element_set(m, env, at, index, args.at(0), value.n) }
+    }
+  } else { let ignored = give_up(m) }
+  return plain(NEXT)
+}
+
+fn execute_while(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  let label = String.from(tree.at(ast.child(tree, node, 0)).tag)
+  while tick(m, node) {
+    let holds = scalar(m, tree, program, env, ast.child(tree, node, 1))
+    if m.state != RUNNING || holds == 0 { break }
+    let flow = execute(m, tree, program, env, ast.child(tree, node, 2))
+    if flow.kind == BREAK && mine(flow, label) { break }
+    if flow.kind == RETURN || (flow.kind != NEXT && !mine(flow, label)) { return move flow }
+  }
+  return plain(NEXT)
+}
+
+fn execute_for(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  let label = String.from(tree.at(ast.child(tree, node, 0)).tag)
+  let iter = ast.child(tree, node, 3)
+  let id = program.identities.at(node)
+  if tree.at(iter).tag != "IterRange" || id < 0 {
+    let ignored = give_up(m)
+    return plain(RETURN)
+  }
+  var i = scalar(m, tree, program, env, ast.child(tree, iter, 0))
+  var last = scalar(m, tree, program, env, ast.child(tree, iter, 1))
+  if tree.at(ast.child(tree, iter, 2)).tag != "true" {
+    if last <= i { return plain(NEXT) }
+    last = last - 1
+  }
+  while i <= last && tick(m, node) {
+    store(env, id, number(i))
+    let flow = execute(m, tree, program, env, ast.child(tree, node, 5))
+    if flow.kind == BREAK && mine(flow, label) { break }
+    if flow.kind == RETURN || (flow.kind != NEXT && !mine(flow, label)) { return move flow }
+    if i == last { break }
+    i = i + 1
+  }
+  return plain(NEXT)
+}
+
+fn execute_return(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  var flow = plain(RETURN)
+  let result = ast.child(tree, node, 0)
+  if tree.at(result).tag != "_" { flow.value = eval(m, tree, program, env, result) }
+  return move flow
+}
+
+fn execute_if(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  let holds = scalar(m, tree, program, env, ast.child(tree, node, 0))
+  if m.state != RUNNING { return plain(RETURN) }
+  if holds != 0 { return execute(m, tree, program, env, ast.child(tree, node, 1)) }
+  let otherwise = ast.child(tree, node, 2)
+  if tree.at(otherwise).tag == "_" { return plain(NEXT) }
+  return execute(m, tree, program, env, otherwise)
+}
+
+// Keep the frames for statements and blocks separate. A comptime call can
+// keep both live at every level of recursion.
+fn execute_block(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
     env: mut Env, node: Int) -> Flow {
   if !tick(m, node) { return plain(RETURN) }
-  let tag = String.from(tree.at(node).tag)
-  if tag == "Block" || tag == "Unsafe" { return execute(m, tree, program, env, ast.child(tree, node, 0)) }
-  if tag == "[" {
-    for statement in list_items(tree, node) {
-      let flow = execute(m, tree, program, env, statement)
-      if flow.kind != NEXT { return move flow }
-      if m.state != RUNNING { return plain(RETURN) }
-    }
-    return plain(NEXT)
+  // Skip block wrappers iteratively while preserving their evaluation steps.
+  var statement = node
+  while tree.at(statement).tag == "Block" || tree.at(statement).tag == "Unsafe" {
+    statement = ast.child(tree, statement, 0)
+    if !tick(m, statement) { return plain(RETURN) }
   }
+  if tree.at(statement).tag != "[" { return execute_statement(m, tree, program, env, statement) }
+  var child = statement + 1
+  while child < tree.at(statement).end {
+    let flow = execute(m, tree, program, env, child)
+    if flow.kind != NEXT { return move flow }
+    if m.state != RUNNING { return plain(RETURN) }
+    child = tree.at(child).end
+  }
+  return plain(NEXT)
+}
+
+fn execute(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  if tree.at(node).tag == "Block" || tree.at(node).tag == "Unsafe" || tree.at(node).tag == "[" {
+    return execute_block(m, tree, program, env, node)
+  }
+  if !tick(m, node) { return plain(RETURN) }
+  return execute_statement(m, tree, program, env, node)
+}
+
+fn execute_statement(m: mut Machine, tree: view List<ast.AstNode>, program: view Program,
+    env: mut Env, node: Int) -> Flow {
+  let tag = String.from(tree.at(node).tag)
   if tag == "Let" {
     let value = eval(m, tree, program, env, ast.child(tree, node, 2))
     store(env, program.identities.at(node), value)
     return plain(NEXT)
   }
-  if tag == "Assign" {
-    let target = ast.child(tree, node, 0)
-    let value = eval(m, tree, program, env, ast.child(tree, node, 1))
-    if m.state != RUNNING { return plain(RETURN) }
-    if tree.at(target).tag == "Var" { store(env, program.identities.at(target), value) }
-    else if tree.at(target).tag == "Method" && ast.name_at(tree, target, 1).eq("at") {
-      let at = array_slot(m, tree, program, env, ast.child(tree, target, 0))
-      let args = list_items(tree, ast.child(tree, target, 2))
-      if at >= 0 && args.len() == 1 {
-        let index = scalar(m, tree, program, env, args.at(0))
-        if m.state == RUNNING { element_set(m, env, at, index, args.at(0), value.n) }
-      }
-    } else { let ignored = give_up(m) }
-    return plain(NEXT)
-  }
+  if tag == "Assign" { return assign(m, tree, program, env, node) }
   if tag == "Expr" {
     let ignored = eval(m, tree, program, env, ast.child(tree, node, 0))
     return plain(NEXT)
   }
-  if tag == "If" {
-    let holds = scalar(m, tree, program, env, ast.child(tree, node, 0))
-    if m.state != RUNNING { return plain(RETURN) }
-    if holds != 0 { return execute(m, tree, program, env, ast.child(tree, node, 1)) }
-    let otherwise = ast.child(tree, node, 2)
-    if tree.at(otherwise).tag == "_" { return plain(NEXT) }
-    return execute(m, tree, program, env, otherwise)
-  }
-  if tag == "While" {
-    let label = String.from(tree.at(ast.child(tree, node, 0)).tag)
-    while tick(m, node) {
-      let holds = scalar(m, tree, program, env, ast.child(tree, node, 1))
-      if m.state != RUNNING || holds == 0 { break }
-      let flow = execute(m, tree, program, env, ast.child(tree, node, 2))
-      if flow.kind == BREAK && mine(flow, label) { break }
-      if flow.kind == RETURN || (flow.kind != NEXT && !mine(flow, label)) { return move flow }
-    }
-    return plain(NEXT)
-  }
-  if tag == "For" {
-    let label = String.from(tree.at(ast.child(tree, node, 0)).tag)
-    let iter = ast.child(tree, node, 3)
-    let id = program.identities.at(node)
-    if tree.at(iter).tag != "IterRange" || id < 0 {
-      let ignored = give_up(m)
-      return plain(RETURN)
-    }
-    var i = scalar(m, tree, program, env, ast.child(tree, iter, 0))
-    var last = scalar(m, tree, program, env, ast.child(tree, iter, 1))
-    if tree.at(ast.child(tree, iter, 2)).tag != "true" {
-      if last <= i { return plain(NEXT) }
-      last = last - 1
-    }
-    while i <= last && tick(m, node) {
-      store(env, id, number(i))
-      let flow = execute(m, tree, program, env, ast.child(tree, node, 5))
-      if flow.kind == BREAK && mine(flow, label) { break }
-      if flow.kind == RETURN || (flow.kind != NEXT && !mine(flow, label)) { return move flow }
-      if i == last { break }
-      i = i + 1
-    }
-    return plain(NEXT)
-  }
+  if tag == "If" { return execute_if(m, tree, program, env, node) }
+  if tag == "While" { return execute_while(m, tree, program, env, node) }
+  if tag == "For" { return execute_for(m, tree, program, env, node) }
   if tag == "Break" || tag == "Continue" {
     var flow = plain(BREAK)
     if tag == "Continue" { flow.kind = CONTINUE }
     flow.label = String.from(tree.at(ast.child(tree, node, 0)).tag)
     return move flow
   }
-  if tag == "Return" {
-    var flow = plain(RETURN)
-    let result = ast.child(tree, node, 0)
-    if tree.at(result).tag != "_" { flow.value = eval(m, tree, program, env, result) }
-    return move flow
-  }
+  if tag == "Return" { return execute_return(m, tree, program, env, node) }
   let ignored = give_up(m)
   return plain(RETURN)
 }
