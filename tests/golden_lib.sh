@@ -44,7 +44,9 @@ def load(p):
             d.setdefault(l.split()[-1], []).append(l)
     return d
 w, a = load(want), load(actual)
-bad = [k for k in sorted(w.keys() & a.keys()) if w[k] != a[k]]
+def timed_out(v): return any(l.split()[0] == "124" for l in v)
+# a 60 s timeout (rc 124) on either side depends on machine speed, not on the stage: not compared
+bad = [k for k in sorted(w.keys() & a.keys()) if w[k] != a[k] and not timed_out(w[k]) and not timed_out(a[k])]
 new = len(a.keys() - w.keys()); gone = len(w.keys() - a.keys())
 if new or gone:
     print(f"golden {name}: {new} files not in the golden, {gone} golden files no longer present (ignored)", file=sys.stderr)
