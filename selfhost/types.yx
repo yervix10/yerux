@@ -3348,25 +3348,28 @@ fn range_name(lo: Int, hi: Int) -> String {
   return "Int<{low}..{high}>"
 }
 
+// Generic code can only do what its bounds promise.
+fn rejects_generic_operator(types: mut Types, tree: view List<ast.AstNode>, index: Int, op: view String) -> Bool {
+  if !listed("+ - * / % && ||", op) { return false }
+  for side in [ast.child(tree, index, 1), ast.child(tree, index, 2)] {
+    if tree.at(side).tag != "Var" { continue }
+    let id = types.identities.at(side)
+    if id < 0 || !types.generics.contains(types.bindings.at(id)) { continue }
+    let parameter = String.from(types.bindings.at(id))
+    point(types, tree, index)
+    issue(types, "cannot use `{op}` on a value of type {parameter}: it is a type parameter")
+    note(types, "generic code can only do what the bounds of {parameter} promise, and `{op}` is not available through any bound")
+    note(types, "help: take the operation as a function parameter, or make the function work on Int")
+    return true
+  }
+  return false
+}
+
 fn binary(types: mut Types, tree: view List<ast.AstNode>, index: Int, hint: view String) -> String {
   let op = ast.name_at(tree, index, 0)
   let left = ast.child(tree, index, 1)
   let right = ast.child(tree, index, 2)
-  let boolean = String.from("Bool")
-  // generic code can only do what its bounds promise
-  if listed("+ - * / % && ||", op) {
-    for side in [left, right] {
-      if tree.at(side).tag != "Var" { continue }
-      let id = types.identities.at(side)
-      if id < 0 || !types.generics.contains(types.bindings.at(id)) { continue }
-      let parameter = String.from(types.bindings.at(id))
-      point(types, tree, index)
-      issue(types, "cannot use `{op}` on a value of type {parameter}: it is a type parameter")
-      note(types, "generic code can only do what the bounds of {parameter} promise, and `{op}` is not available through any bound")
-      note(types, "help: take the operation as a function parameter, or make the function work on Int")
-      return unknown()
-    }
-  }
+  if rejects_generic_operator(types, tree, index, op) { return unknown() }
   if op == "&&" || op == "||" {
     expect_condition(types, tree, left)
     let before = ownership.snapshot(types.moved)
@@ -3378,18 +3381,66 @@ fn binary(types: mut Types, tree: view List<ast.AstNode>, index: Int, hint: view
     types.facts = move facts
     types.dead = was_dead
     ownership.join(types.moved, before)
-    return boolean
+    return String.from("Bool")
+  }
+  if tree.at(left).tag != "Bin" { return binary_operands(types, tree, index, hint, false, "") }
+
+  // A left-associated chain can contain thousands of nodes with little source nesting.
+  // The nested left operands share the hint, and none is a scalar literal.
+  var pending = List<Int>.new()
+  pending.push(index)
+  var node = left
+  var rejected = false
+  while tree.at(node).tag == "Bin" {
+    let nested = ast.name_at(tree, node, 0)
+    if nested == "&&" || nested == "||" { break }
+    let first = ast.child(tree, node, 1)
+    if tree.at(first).tag != "Bin" { break }
+    if rejects_generic_operator(types, tree, node, nested) {
+      rejected = true
+      break
+    }
+    pending.push(node)
+    node = first
   }
   var lhs = unknown()
+  if rejected {
+    point(types, tree, node)
+    if !types.trace { types.expressions.set(node, String.from(lhs)) }
+  } else {
+    types.operand = true
+    lhs = infer(types, tree, node, hint)
+  }
+  var remaining = pending.len()
+  while remaining > 0 {
+    remaining = remaining - 1
+    let parent = pending.at(remaining)
+    lhs = binary_operands(types, tree, parent, hint, true, lhs)
+    point(types, tree, parent)
+    if remaining > 0 && !types.trace { types.expressions.set(parent, String.from(lhs)) }
+  }
+  return move lhs
+}
+
+fn binary_operands(types: mut Types, tree: view List<ast.AstNode>, index: Int, hint: view String,
+    has_left: Bool, inferred_left: view String) -> String {
+  let op = ast.name_at(tree, index, 0)
+  let left = ast.child(tree, index, 1)
+  let right = ast.child(tree, index, 2)
+  let boolean = String.from("Bool")
+  var lhs = unknown()
   var rhs = unknown()
-  if scalar_literal(tree, left) && !scalar_literal(tree, right) {
+  if !has_left && scalar_literal(tree, left) && !scalar_literal(tree, right) {
     types.operand = true
     rhs = infer(types, tree, right, hint)
     types.operand = true
     lhs = infer(types, tree, left, rhs)
   } else {
-    types.operand = true
-    lhs = infer(types, tree, left, hint)
+    if has_left { lhs = String.from(inferred_left) }
+    else {
+      types.operand = true
+      lhs = infer(types, tree, left, hint)
+    }
     var beside = String.from(lhs)
     var value = 0
     var written = right

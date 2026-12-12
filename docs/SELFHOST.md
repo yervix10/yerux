@@ -626,7 +626,7 @@ Current formatter status (2026-11-21): 308/308 files of the Rust dirty set are b
 
 ## Native x86-64 backend in Yerux (`selfhost/native.yx`)
 
-A first self-hosted native backend: `native FILE.ast -o OUT` reads the same linked AST as `codegen` and writes a
+The experimental direct AST emitter `native FILE.ast -o OUT` reads the same linked AST as `codegen` and writes a
 static Linux ELF (one RWX `PT_LOAD`, no libc, entry `_start` calling `main` then `exit(0)`). The AST comes from
 `yerux-self --emit-ast`. Design: a stack machine. Each expression leaves its value in `rax`; a binary operator
 pushes the left operand, evaluates the right into `rcx` and pops the left back. Arguments are pushed left to right and
@@ -647,21 +647,17 @@ structs read from a place. Third round: growable `List<Int>`/`List<Bool>`/`List<
 length, capacity and data address, elements of 8 bytes; `new`, `push`, `len`, `at`/indexing with the same
 `index out of range` panic, `for x in list`) and mutable strings (`String.new`, `String.from`, `push_str`, `push_int`,
 `byte(i)`, `len`) over one `reserve` routine that regrows from the bump heap and copies; text literals share the string
-header (capacity 0), string interpolation (`std__fmt_lit`/`std__fmt_val` of Int and text), `move x`, and `Drop`
-impls are refused. Functions with `mut Int`-style parameters, text comparisons, generics, closures, `Option`/`Result`
-and the low-level intrinsics are still outside. Arithmetic is checked like the Rust backends: overflow
-(addition, subtraction, multiplication, negation, `MIN / -1`) and division or modulo by zero print the same
-`panic: ...` line on stderr and exit 101 (`MIN % -1` is 0). Panic locations (`at file:line:col`) are not printed.
-Everything else stops with `native: unsupported: <construct>` and exit code 3.
+header (capacity 0), string interpolation (`std__fmt_lit`/`std__fmt_val` of Int and text), and `move x`. Lists
+support `List.new()`, indexed `get`, and `set` on Int and Bool elements. Strings support `push_byte` with
+the same bounds check as the release backend. Text and strings compare lexicographically by unsigned byte.
+Arithmetic is checked (overflow, division or modulo by zero), with a `panic: ...` line on stderr and exit 101.
+Panic locations are omitted. Generics, closures, `Option`/`Result`, `Drop` impls and low-level intrinsics remain
+outside this emitter's subset. Unsupported constructs exit 3 and name the construct on stderr.
 
-`tests/selfhost_native.sh` builds the stages and `native`, compiles `tests/selfhost/native/*.yx` (12 programs: Fibonacci
-and gcd, loops and primes, an overflow panic, a division by zero, `match`, text, structs, strings, lists, interpolation, bytes) and every `examples/*.yx` and `tests/*.yx` program with
-both native backends, and requires identical stdout, exit status and first panic line. Measured: **60 of the 481
-corpus programs** fall inside the subset and match the Rust native backend (46 of 459 in the first round, 51 of 481 in
-the second); the other 421 are reported as outside it. The script fails if that number drops below 60. The most frequent
-remaining first blockers are generic functions (34), `__load8` (30), `Vec`-style `new` (22), parameter types other than
-Int and Bool (21), `to_int` (20), `get` (20) and `Err` (17). `native.yx` is built by the Rust compiler; it is not one of the seven
-bootstrap stages yet.
+`tests/selfhost_native.sh` checks the direct AST emitter against corpus goldens and requires
+`nesting_near_limit.yx` to compile and run with an 8 MiB stack. Its corpus count measures the direct AST
+emitter. The release driver uses `lower.yx` and `x64.yx` for native builds. The suite also checks that path
+without a C compiler on deep expressions, generics, destructors and standard library conversions.
 
 ## Native lowering: known differences from the Rust IR
 

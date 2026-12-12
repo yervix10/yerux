@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The self-hosted native x86-64 backend (selfhost/native.yx): programs of its subset must print the same output and
-# exit with the same status as their goldens (recorded from the Rust native backend). Also measures how much of the corpus falls inside the subset.
+# Check the direct AST emitter's subset and the driver's native ELF path against recorded goldens.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export LC_ALL=C
@@ -17,9 +16,11 @@ export YX_IO_TEST=hello_env
 # hand-written subset programs (recorded once from the Rust native backend), tests/expected/<name>.{out,code,stderr}
 # for the corpus (the goldens run_all.sh checks every backend against)
 compare() { # file: build with the self-hosted native backend and compare stdout and exit status with the golden
-  local file=$1 name stdin=/dev/null out code err1
+  local file=$1 backend=${2:-ast} name stdin=/dev/null out code err1
   name=$(basename "$file" .yx)
   local -a av=()
+  [[ -f tests/$name.stdin ]] && stdin=tests/$name.stdin
+  [[ -f tests/$name.args ]] && mapfile -t av <"tests/$name.args"
   [[ -f ${file%.yx}.stdin ]] && stdin=${file%.yx}.stdin
   [[ -f ${file%.yx}.args ]] && mapfile -t av <"${file%.yx}.args"
   if [[ $file == tests/selfhost/native/* ]]; then
@@ -29,8 +30,12 @@ compare() { # file: build with the self-hosted native backend and compare stdout
     [[ -f tests/expected/$name.stderr ]] && err1=tests/expected/$name.stderr
   fi
   [[ -f $out && -f $code ]] || return 3
-  "$driver" --emit-ast "$file" -o "$tmp/prog.ast" >/dev/null 2>&1 || return 2
-  "$tmp/native" "$tmp/prog.ast" -o "$tmp/self.bin" >/dev/null 2>"$tmp/native.err" || return 2
+  if [[ $backend == ast ]]; then
+    "$driver" --emit-ast "$file" -o "$tmp/prog.ast" >/dev/null 2>"$tmp/native.err" || return 2
+    "$tmp/native" "$tmp/prog.ast" -o "$tmp/self.bin" >/dev/null 2>"$tmp/native.err" || return 2
+  else
+    YERUX_CC="$tmp/no-cc" "$driver" build --native "$file" -o "$tmp/self.bin" >/dev/null 2>"$tmp/native.err" || return 2
+  fi
   local rc_self=0
   timeout 10 "$tmp/self.bin" "${av[@]}" <"$stdin" >"$tmp/self.out" 2>"$tmp/self.err" || rc_self=$?
   if [[ $rc_self != "$(cat "$code")" ]] || ! cmp -s "$tmp/self.out" "$out"; then
@@ -65,6 +70,28 @@ if [[ $status != 3 ]] || ! grep -q '^native: unsupported:' "$tmp/o.err"; then
   failures=$((failures + 1))
 fi
 
+# A compiler crash is distinct from an unsupported construct, so require these
+# programs to compile and run before measuring the optional subset.
+required() {
+  local file=$1 backend=$2 status=0
+  compare "$file" "$backend" || status=$?
+  if [[ $status != 0 ]]; then
+    printf 'selfhost native (%s): %s failed (%s)\n' "$backend" "$file" "$status" >&2
+    cat "$tmp/native.err" >&2
+    return 1
+  fi
+}
+
+# Reproduce the previously overflowing compiler invocation under the ordinary Linux stack limit.
+(ulimit -S -s 8192; required tests/nesting_near_limit.yx ast; required tests/nesting_near_limit.yx elf)
+required examples/01_lists.yx ast
+required tests/eval_order_listset.yx ast
+
+# Common AST emitter rejections are handled by the driver used in releases.
+required tests/drop_flow.yx elf
+required tests/generic_function_item.yx elf
+required tests/std_toml_int_extremes.yx elf
+
 # how much of the corpus is inside the subset
 tried=0; inside=0; outside=0
 for file in examples/*.yx tests/*.yx; do
@@ -78,10 +105,10 @@ for file in examples/*.yx tests/*.yx; do
     *) outside=$((outside + 1)) ;;
   esac
 done
-printf 'selfhost native: %d of %d corpus programs compile with the self-hosted native backend and match their goldens (%d outside the subset)\n' \
+printf 'selfhost native: %d of %d corpus programs compile with the direct AST emitter and match their goldens (%d outside the subset)\n' \
   "$inside" "$tried" "$outside"
-if [[ $inside -lt ${SELFHOST_NATIVE_FLOOR:-60} ]]; then
-  printf 'selfhost native: fell below %d corpus programs\n' "${SELFHOST_NATIVE_FLOOR:-60}" >&2
+if [[ $inside -lt ${SELFHOST_NATIVE_FLOOR:-85} ]]; then
+  printf 'selfhost native: fell below %d corpus programs\n' "${SELFHOST_NATIVE_FLOOR:-85}" >&2
   failures=$((failures + 1))
 fi
 [[ $failures == 0 ]]

@@ -346,8 +346,7 @@ fn expression(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
     var kind = String.from(e.expr_types.at(recv))
     if kind.starts_with("view ") { kind = kind.slice(5, kind.len()) }
     if kind.starts_with("mut ") { kind = kind.slice(4, kind.len()) }
-    let one_arg = args + 1 < tree.at(args).end && tree.at(args + 1).end == tree.at(args).end
-    if name == "push_int" && kind == "String" && one_arg {
+    if name == "push_int" && kind == "String" && one {
       expression(e, tree, recv)
       push_rax(e)
       expression(e, tree, args + 1)
@@ -355,16 +354,23 @@ fn expression(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
       call_function(e, e.append_int)
       return
     }
-    if name == "push_str" && kind == "String" && one_arg {
-      expression(e, tree, recv)
-      push_rax(e)
+    if name == "push_str" && kind == "String" && one {
       expression(e, tree, args + 1)
       push_rax(e)
+      expression(e, tree, recv)
+      byte(e, 89)  // pop rcx (text)
+      push_rax(e)
+      byte(e, 81)  // push rcx
       emit_append_text(e)
       return
     }
+    if receiver == "List" && e.bindings.at(recv) < 0 && name == "new" && args + 1 == tree.at(args).end &&
+        is_word_list(tree, e, e.expr_types.at(node)) {
+      emit_alloc(e, 24)
+      return
+    }
     if is_word_list(tree, e, kind) {
-      if name == "push" && one_arg {
+      if name == "push" && one {
         expression(e, tree, recv)
         push_rax(e)
         expression(e, tree, args + 1)
@@ -386,25 +392,54 @@ fn expression(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
         bytes3(e, 72, 139, 0)
         return
       }
-      if name == "at" && one_arg {
-        expression(e, tree, recv)
-        push_rax(e)
-        expression(e, tree, args + 1)
-        mov_rcx_rax(e)
-        byte(e, 95)
-        // unsigned rcx < [rdi] or panic
-        bytes3(e, 72, 59, 15)
-        let inside = jump_forward(e, 130)
-        panic_with(e, "index out of range")
-        here(e, inside)
-        bytes4(e, 72, 139, 71, 16)
+      if one && (name == "at" || name == "get") {
+        list_element(e, tree, recv, args + 1, name == "get")
         bytes4(e, 72, 139, 4, 200)
         let produced = String.from(e.expr_types.at(node))
         if find_struct(tree, e, produced) >= 0 { emit_copy(e, tree, produced) }
         return
       }
+      if name == "set" && (kind == "List" || kind == "List<Int>" || kind == "List<Bool>") && args + 1 < tree.at(args).end {
+        let index = args + 1
+        let value = tree.at(index).end
+        if value < tree.at(args).end && tree.at(value).end == tree.at(args).end {
+          expression(e, tree, index)
+          push_rax(e)
+          expression(e, tree, value)
+          push_rax(e)
+          expression(e, tree, recv)
+          byte(e, 90)  // pop rdx (value)
+          byte(e, 89)  // pop rcx (index)
+          bytes3(e, 72, 137, 199)  // mov rdi, rax (list)
+          checked_list_data(e)
+          bytes4(e, 72, 137, 20, 200)  // mov [rax+rcx*8], rdx
+          mov_rax_imm(e, 0)
+          return
+        }
+      }
     }
-    if name == "byte" && (kind == "String" || kind == "Text") && one_arg {
+    if name == "push_byte" && kind == "String" && one {
+      expression(e, tree, args + 1)
+      bytes2(e, 72, 61)  // cmp rax, 255 (unsigned, also rejects negatives)
+      emit_le(e, 255, 4)
+      let valid = jump_forward(e, 134)
+      panic_with(e, "byte value out of range (0..255)")
+      here(e, valid)
+      push_rax(e)
+      expression(e, tree, recv)
+      push_rax(e)
+      bytes3(e, 72, 137, 199)  // mov rdi, rax
+      emit_reserve_call(e, 1, 1)
+      byte(e, 95)  // pop rdi (header)
+      pop_rax(e)  // value
+      bytes3(e, 72, 139, 15)  // mov rcx, [rdi] (length)
+      bytes4(e, 72, 139, 87, 16)  // mov rdx, [rdi+16] (data)
+      bytes3(e, 136, 4, 10)  // mov [rdx+rcx], al
+      bytes3(e, 72, 255, 7)  // inc qword [rdi]
+      mov_rax_imm(e, 0)
+      return
+    }
+    if name == "byte" && (kind == "String" || kind == "Text") && one {
       expression(e, tree, recv)
       push_rax(e)
       expression(e, tree, args + 1)
@@ -439,6 +474,32 @@ fn expression(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
   }
   if tag == "Method" { unsupported("method {ast.name_at(tree, node, 1)}") }
   unsupported("expression {tag}")
+}
+
+// The list is in rdi and the index in rcx. On success rax is the data pointer.
+fn checked_list_data(e: mut Emitter) {
+  bytes3(e, 72, 59, 15)
+  let inside = jump_forward(e, 130)  // unsigned index < length, including rejection of negative indices
+  panic_with(e, "index out of range")
+  here(e, inside)
+  bytes4(e, 72, 139, 71, 16)
+}
+
+fn list_element(e: mut Emitter, tree: view List<ast.AstNode>, receiver: Int, index: Int, by_value: Bool) {
+  if by_value {
+    expression(e, tree, index)
+    push_rax(e)
+    expression(e, tree, receiver)
+    bytes3(e, 72, 137, 199)  // mov rdi, rax
+    byte(e, 89)  // pop rcx
+  } else {
+    expression(e, tree, receiver)
+    push_rax(e)
+    expression(e, tree, index)
+    mov_rcx_rax(e)
+    byte(e, 95)  // pop rdi
+  }
+  checked_list_data(e)
 }
 
 fn find_struct(tree: view List<ast.AstNode>, e: view Emitter, name: view String) -> Int {
@@ -762,11 +823,27 @@ fn match_construct(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
 }
 
 fn binary(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
+  var pending = List<Int>.new()
+  var left = node
+  while tree.at(left).tag == "Bin" {
+    pending.push(left)
+    left = ast.child(tree, left, 1)
+  }
+  expression(e, tree, left)
+  var remaining = pending.len()
+  while remaining > 0 {
+    remaining = remaining - 1
+    let parent = pending.at(remaining)
+    binary_right(e, tree, parent)
+  }
+}
+
+// rax already holds the left operand.
+fn binary_right(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
   let op = ast.name_at(tree, node, 0)
   let left = ast.child(tree, node, 1)
   let right = ast.child(tree, node, 2)
   if op == "&&" || op == "||" {
-    expression(e, tree, left)
     test_rax(e)
     var branch = JZ
     if op == "||" { branch = JNZ }
@@ -776,13 +853,21 @@ fn binary(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
     return
   }
   let operand = String.from(e.expr_types.at(left))
-  if operand == "Text" || operand == "String" || operand == "view String" { unsupported("text comparison") }
-  expression(e, tree, left)
+  let compare = comparison_code(op)
+  if operand == "Text" || operand == "String" || operand == "view String" {
+    let other = String.from(e.expr_types.at(right))
+    if compare == 0 || !(other == "Text" || other == "String" || other == "view String") { unsupported("text operator {op}") }
+    push_rax(e)
+    expression(e, tree, right)
+    mov_rcx_rax(e)
+    pop_rax(e)
+    compare_text(e, compare)
+    return
+  }
   push_rax(e)
   expression(e, tree, right)
   mov_rcx_rax(e)
   pop_rax(e)
-  let compare = comparison_code(op)
   if compare != 0 {
     bytes3(e, 72, 57, 200)
     bytes3(e, 15, compare, 192)
@@ -839,6 +924,29 @@ fn binary(e: mut Emitter, tree: view List<ast.AstNode>, node: Int) {
     return
   }
   unsupported("operator {op}")
+}
+
+// Compare two string headers in rax and rcx, lexicographically by unsigned byte.
+fn compare_text(e: mut Emitter, comparison: Int) {
+  bytes3(e, 76, 139, 0)  // mov r8, [rax] (left length)
+  bytes3(e, 76, 139, 9)  // mov r9, [rcx] (right length)
+  bytes4(e, 72, 139, 112, 16)  // mov rsi, [rax+16]
+  bytes4(e, 72, 139, 121, 16)  // mov rdi, [rcx+16]
+  bytes3(e, 76, 137, 193)  // mov rcx, r8
+  bytes3(e, 77, 57, 200)  // cmp r8, r9
+  bytes4(e, 73, 15, 71, 201)  // cmova rcx, r9
+  bytes3(e, 72, 57, 201)  // empty prefixes compare equal even when cmpsb makes no comparison
+  bytes2(e, 243, 166)  // repe cmpsb
+  let different = jump_forward(e, JNZ)
+  bytes3(e, 77, 57, 200)  // equal prefix: compare lengths
+  here(e, different)
+  var condition = comparison
+  if comparison == 156 { condition = 146 }  // setb
+  if comparison == 158 { condition = 150 }  // setbe
+  if comparison == 159 { condition = 151 }  // seta
+  if comparison == 157 { condition = 147 }  // setae
+  bytes3(e, 15, condition, 192)
+  bytes3(e, 15, 182, 192)
 }
 
 fn find_function(tree: view List<ast.AstNode>, e: view Emitter, name: view String) -> Int {
@@ -1201,6 +1309,14 @@ fn function(e: mut Emitter, tree: view List<ast.AstNode>, index: Int) {
     let ty = ast.child(tree, p, 2)
     if tree.at(ty).tag != "Type" { unsupported("parameter types other than Int and Bool") }
     let kind = ast.name_at(tree, ty, 0)
+    if kind == "List" {
+      let args = ast.child(tree, ty, 1)
+      if args + 1 < tree.at(args).end {
+        let element = args + 1
+        if tree.at(element).tag != "Type" || tree.at(ast.child(tree, element, 1)).end != ast.child(tree, element, 1) + 1 ||
+            !is_word_list(tree, e, "List<{ast.name_at(tree, element, 0)}>") { unsupported("a parameter of this List type") }
+      }
+    }
     if tree.at(ast.child(tree, p, 1)).tag == "Mut" && find_struct(tree, e, kind) < 0 && kind != "List" && kind != "String" {
       unsupported("a mut parameter that is not a struct")
     }

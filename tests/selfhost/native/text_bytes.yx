@@ -1,0 +1,16 @@
+fn main() {
+  let a = "alpha"
+  print(a == "alpha")
+  print(a != "alph")
+  print("" < "alpha")
+  print(a <= "alpha")
+  print("alpha!" > a)
+  print("ø" >= "z")
+  print(a > "alphe")
+  var bytes = String.new()
+  bytes.push_byte(0)
+  bytes.push_byte(255)
+  print(bytes.byte(0))
+  print(bytes.byte(1))
+  bytes.push_byte(256)
+}
