@@ -4,9 +4,9 @@ Build the two command-line programs on Linux x86-64. The same source works
 with the C backend when the build omits `--native`.
 
 ```sh
-cargo build --release
-target/release/yerux build examples/real/http/server.yx --native -o /tmp/yerux-http-server
-target/release/yerux build examples/real/http/client.yx --native -o /tmp/yerux-http-client
+Y="${YERUX_BIN:-target/selfhost-native/yerux-self}"   # or any installed yerux
+"$Y" build examples/real/http/server.yx --native -o /tmp/yerux-http-server
+"$Y" build examples/real/http/client.yx --native -o /tmp/yerux-http-client
 /tmp/yerux-http-server 8080 examples/real/http/public
 ```
 

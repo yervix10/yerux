@@ -6,8 +6,8 @@ script files with integers, strings, variables and named functions.
 Build and run on Linux x86-64:
 
 ```sh
-cargo build --release
-target/release/yerux build examples/real/minilang/minilang.yx --native -o /tmp/yerux-minilang
+Y="${YERUX_BIN:-target/selfhost-native/yerux-self}"   # or any installed yerux
+"$Y" build examples/real/minilang/minilang.yx --native -o /tmp/yerux-minilang
 /tmp/yerux-minilang examples/real/minilang/scripts/factorial.mini examples/real/minilang/scripts/strings.mini
 ```
 
