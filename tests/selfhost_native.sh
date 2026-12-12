@@ -83,9 +83,18 @@ required() {
 }
 
 # Reproduce the previously overflowing compiler invocation under the ordinary Linux stack limit.
-(ulimit -S -s 8192; required tests/nesting_near_limit.yx ast; required tests/nesting_near_limit.yx elf)
+(
+  ulimit -S -s 8192
+  for backend in ast elf; do
+    required tests/nesting_near_limit.yx "$backend"
+    required tests/conf_comptime_depth_999.yx "$backend"
+  done
+)
 required examples/01_lists.yx ast
 required tests/eval_order_listset.yx ast
+required tests/agg_enum_payloads.yx ast
+required tests/agg_enum_in_struct.yx ast
+required tests/panic_string_place.yx ast
 
 # Common AST emitter rejections are handled by the driver used in releases.
 required tests/drop_flow.yx elf
